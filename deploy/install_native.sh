@@ -18,9 +18,13 @@ apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates \
   python3 python3-pip python3-venv python3-dev pkg-config build-essential \
   gpiod libgpiod-dev i2c-tools mariadb-server mariadb-client age openssl util-linux
+if ! getent group i2c >/dev/null 2>&1; then
+  groupadd --system i2c
+fi
 if ! id aquacore >/dev/null 2>&1; then
   useradd --system --create-home --shell /usr/sbin/nologin aquacore
 fi
+usermod -a -G i2c aquacore
 if [[ -e "$DEST/.git" ]]; then
   info "Existing checkout found; leaving source files unchanged. Update manually using git pull."
 elif [[ -e "$DEST" ]]; then
