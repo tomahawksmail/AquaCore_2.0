@@ -8,7 +8,7 @@ ok() { printf 'PASS  %s\n' "$*"; }
 warn() { printf 'WARN  %s\n' "$*"; warnings=$((warnings+1)); }
 fail() { printf 'FAIL  %s\n' "$*"; issues=$((issues+1)); }
 
-echo 'AquaCore 1.0 live installation check (READ-ONLY)'
+echo 'AquaCore 2.0 live installation check (READ-ONLY)'
 echo 'No physical relay or sensor test is performed.'
 echo
 
@@ -44,7 +44,8 @@ if command -v mariadb >/dev/null 2>&1 && mariadb _AquaCore_ -N -e 'SELECT 1' >/d
                 'options cooler_on_c' 'options cooler_off_c' \
                 'fertilizer_pump2 fertilizer_weekdays' 'fertilizer_pump2 fertilizer_dose_ml' \
                 'status fertilizer_pump_status' 'status fertilizer_pump2_status' \
-                'sensor_calibration ph_factor' 'sensor_calibration tds_factor' \
+                'sensor_calibration ph686_voltage' 'sensor_calibration ph401_voltage' \
+                'sensor_calibration ntc_enabled' 'sensor_calibration tds_factor' \
                 'data tds' 'psutil RAM_total'; do
         read -r tbl col <<< "$spec"
         sql="SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='_AquaCore_' AND table_name='$tbl' AND column_name='$col'"
