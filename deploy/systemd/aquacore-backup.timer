@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly AquaCore encrypted off-device backup (opt-in only)
+
+[Timer]
+OnCalendar=Sun *-*-* 03:15:00
+Persistent=true
+Unit=aquacore-backup.service
+
+[Install]
+WantedBy=timers.target
