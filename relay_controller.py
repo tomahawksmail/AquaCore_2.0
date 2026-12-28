@@ -314,22 +314,22 @@ class FertilizerPump:
                 with database() as connection:
                     with connection.cursor() as cursor:
                         cursor.execute(
-                        f"UPDATE {self.table} SET fertilizer_pulse_state='interrupted',"
-                        "fertilizer_pulse_finished_at=NOW(3) "
-                        "WHERE fertilizer_pulse_state='running'"
-                    )
-                    if self.table == "fertilizer_pump2":
-                        # Never replay a pending Pump 2 pulse from before reboot,
-                        # even when its timestamp happens to be recent.
-                        cursor.execute(
-                            "UPDATE fertilizer_pump2 SET "
-                            "fertilizer_manual_processed_id=GREATEST("
-                            "fertilizer_manual_processed_id,fertilizer_manual_request_id),"
-                            "fertilizer_pulse_state='interrupted',"
+                            f"UPDATE {self.table} SET fertilizer_pulse_state='interrupted',"
                             "fertilizer_pulse_finished_at=NOW(3) "
-                            "WHERE fertilizer_pulse_state IN ('queued','stop_requested') "
-                            "OR fertilizer_manual_processed_id<fertilizer_manual_request_id"
+                            "WHERE fertilizer_pulse_state='running'"
                         )
+                        if self.table == "fertilizer_pump2":
+                            # Never replay a pending Pump 2 pulse from before reboot,
+                            # even when its timestamp happens to be recent.
+                            cursor.execute(
+                                "UPDATE fertilizer_pump2 SET "
+                                "fertilizer_manual_processed_id=GREATEST("
+                                "fertilizer_manual_processed_id,fertilizer_manual_request_id),"
+                                "fertilizer_pulse_state='interrupted',"
+                                "fertilizer_pulse_finished_at=NOW(3) "
+                                "WHERE fertilizer_pulse_state IN ('queued','stop_requested') "
+                                "OR fertilizer_manual_processed_id<fertilizer_manual_request_id"
+                            )
             except (pymysql.MySQLError, OSError, RuntimeError) as exc:
                 LOG.error("Cannot clear old pump %s state during startup: %s; "
                           "all aquarium outputs remain OFF until preflight succeeds",
