@@ -242,37 +242,41 @@ sudo systemctl restart aquacore.service aquacore-telegram.service aquacore-sched
 ## Testing criteria
 Verify SSH, MariaDB connectivity/schema, login and CSRF, scheduler mode, Telegram owner and additional users, relay input polarity, relay behavior during DB outage, Tailscale certificate/access, reboot persistence and power-loss/recovery **before connecting mains equipment**.
 
-## ADS1115 TDS database collector (provisional ppm)
+## ADS1115 water sensor collector (A0 pH / A1 NTC / A3 TDS)
 
-The ADS1115 ADC has been detected at **I2C bus 2, address 0x48**, with the analog TDS transmitter connected to **A3**. `tds_collector.py` samples A3, applies the same temperature-compensated DFRobot-style polynomial as `sensorstest.py`, and multiplies by the **provisional 0.2626 factor** derived by assuming boiled Primo water was 13 ppm. **This is not a true calibration.** Default water temperature is **22 C**, manually estimated; change `--temperature` when water temperature changes.
+The `aquacore-tds.service` process samples ADS1115 0x48 on I²C bus 2,
+writes calibrated pH and TDS using measured A1 temperature, and stores
+missing values as NULL (no fixed 22°C estimate). It normally writes one
+real sample every 30 seconds. The scheduler no longer writes fake zero
+water measurements during sensor outages.
 
-Only `data.tds` receives a measured value; `data.temp` and `data.ph` are inserted as `NULL`, because those probes have not been configured. One row is written every 30 seconds, using MariaDB `NOW()`; errors do not insert fake TDS readings. The scheduler's missing-data zero fallback still applies after 60s without any rows.
+**Prerequisites:** install the 3.3V A1 NTC divider; enable and calibrate A1
+in MariaDB; then deploy the two-buffer schema migration and new collector
+code together. Existing pH voltages become 2.54 V = 6.86 and 3.04 V = 4.01,
+with both reference temperatures initially assumed 25°C. Verify and
+recapture both buffers with actual liquid temperatures before trusting pH.
 
-### One-time test before enabling service
+Read-only A0/A1/A3 hardware inspection:
+
 ```bash
-sudo -u aquacore git -C /opt/aquacore pull --ff-only origin master
-sudo usermod -aG i2c aquacore
-sudo bash -c '
-set -a
-. /etc/aquacore/web.env
-set +a
-cd /opt/aquacore
-exec runuser -u aquacore -- .venv/bin/python tds_collector.py --bus 2 --temperature 22 --once
-'
-sudo mariadb _AquaCore_ -e 'SELECT Id,Datetime,temp,ph,tds FROM data ORDER BY Id DESC LIMIT 3;'
+sudo -u aquacore -g i2c /opt/aquacore/.venv/bin/python \
+  /opt/aquacore/sensorstest.py --bus 2 --all-channels --ntc --once
 ```
 
-### Enable native service
+**Service launch changed:** remove the legacy `--temperature 22` flag.
+After updating source, copy the replacement unit and reload systemd
+before starting the collector:
+
 ```bash
 sudo cp /opt/aquacore/deploy/systemd/aquacore-tds.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now aquacore-tds.service
+sudo systemctl restart aquacore-tds.service
 sudo journalctl -u aquacore-tds.service -n 30 --no-pager
 ```
 
-If I2C is denied, verify `getent group i2c`, `ls -l /dev/i2c-2` and the service's `SupplementaryGroups=i2c`. Do not start an additional copy of the collector manually while the service runs.
-
-**Electrical caution:** The ADC was earlier powered at 5 V while its I2C pins directly connected to the Orange Pi's 3.3 V GPIO. Use a proper level shifter or power ADS1115 at 3.3 V with analog voltage in range before running continuously. The TDS transmitter can remain at 5 V if its actual analog output stays within the ADC supply and input limits.
+See [sensor and database migration guide](PH_AND_DATABASE_AUDIT_20261116.md).
+The 0.2626 TDS multiplier remains operator-provisional until independently
+checked with a certified conductivity standard.
 
 ## Fertilizer pump — once-daily timed pulse
 
@@ -403,107 +407,72 @@ sudo systemctl restart aquacore.service aquacore-relays.service
 
 ## Water temperature (ADS1115 A1 NTC) and calibrated pH (ADS1115 A0)
 
-### Wiring — W1209-compatible waterproof 10k NTC B3950 probe (sensor only)
+### Current AquaCore wiring: 5 V ADC and pH module, separate 3.3 V NTC divider
 
-**The W1209/W1401 controller board is not used.** Use a standalone waterproof NTC probe specified as **R25=10k ohms, beta=3950** and a **10k ohm fixed resistor** (1% preferred). An NTC is a passive, nonpolarized two-wire resistor; connect either probe wire to either side.
+PH-4502C and the ADS1115 breakout remain powered at **5 V**. Only the
+planned temperature sensor divider uses **3.3 V**: a two-wire waterproof
+**10 kΩ B3950 NTC** and a separate fixed **10 kΩ pull-up resistor**:
 
 ```text
-              Orange Pi 3.3 V (physical pin 1)
-                          |
-                     10k ohm fixed
-                          |
-           ADS1115 A1 ----+------ NTC probe lead 1
-                                 NTC probe lead 2
-                                       |
-          Common GND ------------------+---- ADS1115 GND
-
-pH transmitter PO (analog) ---------------- ADS1115 A0
-TDS transmitter analog output ------------- ADS1115 A3
-
-ADS1115 VDD ------------------------------- Orange Pi 3.3 V
-ADS1115 SDA ------------------------------- Orange Pi pin 3  (PI8)
-ADS1115 SCL ------------------------------- Orange Pi pin 5  (PI7)
-ADS1115 ADDR ------------------------------ GND (I2C address 0x48)
-ADS1115 GND ------------------------------- common GND
-pH transmitter VCC ------------------------ regulated 5 V
-pH transmitter GND ------------------------ common GND
-TDS transmitter VCC ----------------------- module-rated supply (5 V if specified)
-
-Disconnect the previous pH-board T1 or T2 wires from ADS1115 A1.
-Do NOT connect the NTC divider to 5 V. No resistor divider is needed
-on the NTC line because the entire divider operates at 3.3 V.
+                  +3.3 V (divider ONLY)
+                     |
+                  fixed 10 kΩ
+                     |
+ADS1115 A1 ----------+----- NTC 10 kΩ B3950 ---- common GND
+ADS1115 VDD <--------+5 V (power rail, not the A1 junction)
+ADS1115 GND <-------- common GND
+PH-4502C PO --------> ADS1115 A0
+TDS analog output --> ADS1115 A3
 ```
 
-**Electrical safety:** The Orange Pi GPIO I2C is **3.3 V only**. Power the ADS1115 at 3.3 V or use a proper bidirectional I2C level shifter if the ADC is powered at 5 V. The ADS1115 analog input voltage must never exceed its actual VDD (within datasheet absolute limits), even though the PGA is set to +/-4.096 V. Measure the pH-module PO and TDS-module analog signal against common GND before connecting them to a 3.3 V-powered ADS1115; add appropriate analog scaling if either can exceed the ADC's supply. The previous pH A0 measurement ~3.18 V is near a 3.3 V rail. **Do not use a 5 V-pulled-up digital T2 output on A1.** Never put mains or motor wiring on the sensor ground bus.
+At 25°C, the 10 kΩ NTC and 10 kΩ fixed resistor produce about **1.65 V**
+at A1. The NTC is nonpolarized. **Do not enable A1 until the hardware
+is physically installed**, and remove any previous PH-4502C T1/T2 signal
+from A1. The supply in AquaCore's NTC conversion is **3.3 V**, sourced
+from MariaDB.
 
-Temperature formula (fixed resistor on supply side): `R_NTC = 10000 * VA1 / (VDD - VA1)`; `1/T_K = 1/298.15 + ln(R_NTC/10000)/3950`; `C = T_K - 273.15`. Conversion assumes a genuine B3950 probe and a measured 3.3 V divider supply. Out-of-range or saturated measurements are rejected, not stored as fake temperature values.
+**Important:** 5 V power on ADS1115 does not imply its SDA/SCL lines can
+safely connect directly to Orange Pi Zero 2W 3.3 V GPIO. Some ADS1115
+breakouts pull the I²C lines up to 5 V. Verify the actual breakout's pull-up
+network and use a suitable bidirectional I²C level shifter if needed.
+**Never allow 5 V on Orange Pi 3.3 V GPIO.** The current ADC PGA is ±4.096 V;
+an A1/A0/A3 input can saturate above +4.096 V despite the ADC's 5 V VDD.
 
-### Read-only diagnosis — no database writes
+### Water temperature and two-buffer pH calibration
+
+The current A1 NTC setup uses a fixed 10k resistor from **3.3 V** to
+ADS1115 A1, plus a 10k B3950 NTC from A1 to ground. It is configured
+and calibrated in MariaDB; do not use legacy NTC environment flags.
+
+**A0 calibration references:** 2.54 V = pH 6.86 and 3.04 V = pH 4.01.
+The reference temperatures are provisionally assumed to be **25°C**
+until the user recaptures both buffers with measured buffer-liquid temperatures.
+A1 must be enabled and calibrated to calculate real pH and TDS in the
+running collector: no fixed-water-temperature substitute is used.
+
+Before deploying the new sensor code on an existing installation, take
+a verified backup, secure relay states and stop services. Apply the
+**one-time** `deploy/sql/ph_two_buffer_ntc_migration.sql` before restart;
+it removes obsolete temporary and three-buffer calibration columns.
+Do NOT run the clean-install SQL on existing data.
+
+Read-only wiring check:
 
 ```bash
-cd /opt/aquacore
-sudo .venv/bin/python sensorstest.py --bus 2 --all-channels --ntc --temperature 21.6
+sudo -u aquacore -g i2c /opt/aquacore/.venv/bin/python \
+  /opt/aquacore/sensorstest.py --bus 2 --all-channels --ntc --once
 ```
 
-If A1 is at ~1.65 V in a 25 C environment, it corresponds to approximately 25 C for a 10k/B3950 probe. If A1 reads `4.09588 V (raw=32767)`, the ADC is **saturated**: disconnect the sensor and inspect wiring, voltage and supply before continuing.
+See [the calibration and database migration guide](PH_AND_DATABASE_AUDIT_20261116.md)
+for sample, calibration, MariaDB cleanup and Telegram/web chart consistency.
 
-### pH conversion — requires two-buffer calibration
+## Sensor calibration and active-low water leak Telegram alarm (November 2026)
 
-The pH board outputs `PO` on ADS1115 `A0`. The previous A0 voltage (~3.18 V) **is not enough to calculate pH**. The PO signal must be measured with the probe in certified **pH 7.00** and **pH 4.00** calibration buffers, preferably at similar stable temperatures. Record the median A0 voltage in each, rinse the probe between solutions. **Do not infer buffer voltages from ordinary tap water or from generic pH module offsets.**
-
-```bash
-# Raw A0 voltage plus measured A1 water temperature and TDS:
-sudo .venv/bin/python sensorstest.py --bus 2 --all-channels --ntc --temperature 21.6
-
-# Only AFTER recording your actual buffer voltages (examples are placeholders):
-sudo .venv/bin/python sensorstest.py --bus 2 --all-channels --ntc --temperature 21.6 \
-  --ph7-voltage YOUR_MEASURED_PH7_V --ph4-voltage YOUR_MEASURED_PH4_V
-```
-
-`pH = 7 - 3 * (VA0 - V7) / (V4 - V7)`. This is a two-point linear calibration at approximately the calibration temperature, **not a complete temperature-compensated electrode model**. Recalibrate periodically and when the probe, amplifier or voltage scaling changes; check pH 7 and pH 4 first before trusting the reported pH.
-
-### Enable optional temperature and pH database measurements
-
-`tds_collector.py` and `aquacore-tds.service` remain the **single sensor-data writer**, inserting the existing `data(Datetime, temp, ph, tds)` fields every 30 seconds. The defaults remain conservative: `temp=NULL` without enabled thermistor; `ph=NULL` without two measured buffer voltages. When the NTC is enabled and valid, its temperature replaces the manual fallback for TDS compensation. **The existing TDS calibration factor 0.2626 is provisional.**
-
-After verifying the hardware, add these variables to `/etc/aquacore/web.env` (do not commit passwords or environment files):
-
-```ini
-NTC_ENABLED=true
-NTC_SUPPLY_V=3.3
-TDS_WATER_TEMP_C=21.6
-# Only after real pH 7/4 calibration, add BOTH:
-# PH7_V=<measured voltage>
-# PH4_V=<measured voltage>
-```
-
-```bash
-sudo -u aquacore git -C /opt/aquacore pull --ff-only origin master
-sudo nano /etc/aquacore/web.env
-sudo systemctl restart aquacore-tds.service
-sudo journalctl -u aquacore-tds.service -n 30 --no-pager
-sudo mariadb _AquaCore_ -e 'SELECT Datetime,temp,ph,tds FROM data ORDER BY Id DESC LIMIT 5;'
-```
-
-**Only enable NTC_ENABLED after physically installing the correct divider.** An invalid or absent NTC will leave `temp=NULL` while using `TDS_WATER_TEMP_C` as a fallback for TDS. The pH field is deliberately NULL until a real two-buffer calibration is supplied. Do not feed these estimates into automated chemical dosing or heater failsafes without independent verification.
-
-
-## Sensor calibration dialog and active-low water leak Telegram alarm (November 2026)
-
-### Apply SQL migration before restarting the sensor collector or web process
-
-```bash
-sudo -u aquacore git -C /opt/aquacore pull --ff-only origin master
-sudo mariadb _AquaCore_ < /opt/aquacore/deploy/sql/sensor_calibration.sql
-sudo mariadb _AquaCore_ -e "SELECT * FROM sensor_calibration;"
-sudo systemctl restart aquacore.service aquacore-tds.service
-```
-
-In **Settings → Sensor calibration → Calibrate sensors**, an admin can capture averaged, stability-checked ADS1115 A1 and A0 readings, then explicitly save. A reading must be captured within 15 minutes before saving; unsteady or ADC-saturated signals are rejected. Pump operations are unaffected.
-
-**Temperature:** The calibration dialog assumes **NTC 10k B3950 wired A1-to-GND with fixed 10k pull-up to 3.3V** as documented in the section above. **If that new probe isn't physically installed, do not use the temperature calibration dialog or enable `NTC_ENABLED`.** Place an independent thermometer and NTC together in water, sample A1, enter measured reference C (5–40 C), and save. Offset is limited to +/-5 C and saved to `sensor_calibration.temp_offset_c`. This offset applies to `data.temp` and TDS temperature compensation once `NTC_ENABLED=true`.
-
-**pH:** Place the probe in certified pH 7.00 buffer and capture A0 after stabilization, rinse, place in certified pH 4.00 buffer and capture again, check the certification acknowledgement and save. The collector automatically uses the saved `ph7_voltage` and `ph4_voltage` from `sensor_calibration` for new data rows. Drinking water, homemade vinegar dilutions and 5% vinegar are **not** certified calibration buffers. No pH will be reported unless valid reference voltages are stored. The existing pH ADC wiring is not modified in this update. Calibration cannot fix unsafe 5V-to-3.3V I2C pull-up or A0 overvoltage: **check actual signals independently**.
+In Settings → Sensor calibration, calibrate A1 with a glass thermometer.
+Then check the current pH 6.86 / 4.01 pair; recapture it using both probes
+immersed in the *same* pH buffer, or manually enter its actual temperature.
+Raw pH voltage refreshes every 0.5 seconds, and saved readings use a robust
+multi-sample median. Calibrating pH does not energize any relay.
 
 ### Water alarm wiring — physical header pin 35 / PI2 / line 258
 

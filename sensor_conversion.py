@@ -1,9 +1,11 @@
-"""AquaCore analog sensor conversion helpers.
+"""AquaCore ADS1115 sensor conversions.
 
-A1: 10k NTC B3950 connected from ADC A1 to GND with an external
-10k resistor from A1 to 3.3 V. Never connect the old pH module T1/T2
-to this input at the same time.
-A0: pH voltage, requires two measured buffer reference voltages.
+A0: pH electrode with measured 6.86 / 4.01 two-buffer calibration.
+A1: 10k NTC B3950 with a fixed 10k resistor from 3.3 V to A1.
+A3: TDS; its temperature correction is handled by sensorstest.py.
+
+The pair 2.54 V / pH 6.86 and 3.04 V / pH 4.01 is assumed to have
+been measured at 25 C unless buffer temperatures are recaptured.
 """
 import math
 
@@ -13,120 +15,86 @@ NTC_BETA = 3950.0
 NTC_FIXED_OHMS = 10000.0
 NTC_SUPPLY_V = 3.3
 
+DEFAULT_PH686_V = 2.54
+DEFAULT_PH401_V = 3.04
+DEFAULT_PH_CALIBRATION_C = 25.0
 
-def ntc_celsius(volts, *, supply_v=NTC_SUPPLY_V,
-                fixed_ohms=NTC_FIXED_OHMS, r0_ohms=NTC_R0_OHMS,
-                beta=NTC_BETA):
-    """Convert a 10k/B3950 thermistor voltage into degrees Celsius.
-
-    Divider: 3.3V -> 10k fixed resistor -> ADS1115 A1 -> NTC -> GND.
-    Raise ValueError on open/short/saturated/implausible voltages.
-    """
-    if not all(math.isfinite(v) and v > 0 for v in
-               (supply_v, fixed_ohms, r0_ohms, beta)):
-        raise ValueError("Invalid NTC circuit parameters")
-    if not math.isfinite(volts) or volts <= 0.02 or volts >= supply_v - 0.02:
-        raise ValueError("NTC input is disconnected, shorted, or outside the divider range")
-    resistance = fixed_ohms * volts / (supply_v - volts)
-    kelvin = 1.0 / (1.0 / (NTC_REFERENCE_C + 273.15)
-                    + math.log(resistance / r0_ohms) / beta)
-    temp = kelvin - 273.15
-    if not -10 <= temp <= 60:
-        raise ValueError("NTC reading outside the expected aquarium range")
-    return temp
-
-
-def calibrated_ph(volts, ph7_voltage, ph4_voltage):
-    """Linear pH estimate from actual pH 7 and pH 4 buffer voltages.
-
-    This is NOT a substitute for real two-buffer calibration.
-    No invented zero offset or generic mV-per-pH slope is assumed.
-    """
-    if not all(math.isfinite(v) for v in (volts, ph7_voltage, ph4_voltage)):
-        raise ValueError("Invalid pH voltages")
-    delta = ph4_voltage - ph7_voltage
-    if abs(delta) < 0.03:
-        raise ValueError("pH calibration voltages are too close")
-    result = 7.0 - 3.0 * (volts - ph7_voltage) / delta
-    if not 0 <= result <= 14:
-        raise ValueError("pH estimate outside physical 0-14 range")
-    return result
-
-
-def calibrated_ph_from_points(volts, ph_a, volts_a, ph_b, volts_b):
-    """Calculate pH using two measured buffer points (pH, volts).
-
-    Unlike calibrated_ph(), reference pH values need not be exactly 4 and 7.
-    """
-    values = (volts, ph_a, volts_a, ph_b, volts_b)
-    if not all(math.isfinite(value) for value in values):
-        raise ValueError("Invalid pH calibration values")
-    if not 0 <= ph_a <= 14 or not 0 <= ph_b <= 14 or ph_a == ph_b:
-        raise ValueError("Invalid reference buffer pH values")
-    if abs(volts_b - volts_a) < 0.03:
-        raise ValueError("pH calibration voltages are too close")
-    result = ph_a + (volts - volts_a) * (ph_b - ph_a) / (volts_b - volts_a)
-    if not 0 <= result <= 14:
-        raise ValueError("pH estimate outside physical 0-14 range")
-    return result
-
-
-# Typical NIST-compatible pH buffer temperature tables for 4.01, 6.86 and 9.18.
-# The nominal label is specified at 25 C. For other manufacturers use their
-# buffer temperature chart if it differs. See Hanna Instruments HI510 annex.
+# Buffer chemistry varies with temperature. These are pH 4.01 and 6.86
+# buffer-family reference points at the stated temperatures, NOT a table
+# of aquarium-water pH or an adjustment to sample chemistry.
 PH_BUFFER_TABLE = {
     "ph401": ((0,4.01),(5,4.00),(10,4.00),(15,4.00),(20,4.00),
               (25,4.01),(30,4.02),(35,4.03),(40,4.04),(45,4.05),(50,4.06)),
     "ph686": ((0,6.98),(5,6.95),(10,6.92),(15,6.90),(20,6.88),
               (25,6.86),(30,6.85),(35,6.84),(40,6.84),(45,6.83),(50,6.83)),
-    "ph918": ((0,9.46),(5,9.39),(10,9.33),(15,9.27),(20,9.22),
-              (25,9.18),(30,9.14),(35,9.11),(40,9.07),(45,9.04),(50,9.01)),
 }
 
 
+def ntc_celsius(volts, *, supply_v=NTC_SUPPLY_V,
+                fixed_ohms=NTC_FIXED_OHMS, r0_ohms=NTC_R0_OHMS,
+                beta=NTC_BETA):
+    """Convert 3.3V -> 10k pullup -> A1 -> NTC -> GND to degrees Celsius."""
+    if not all(math.isfinite(v) and v > 0 for v in
+               (supply_v, fixed_ohms, r0_ohms, beta)):
+        raise ValueError("Invalid NTC circuit parameters")
+    if not math.isfinite(volts) or volts <= 0.02 or volts >= supply_v - 0.02:
+        raise ValueError("NTC input disconnected or outside divider range")
+    resistance = fixed_ohms * volts / (supply_v - volts)
+    temp = (1.0 / (1.0 / (NTC_REFERENCE_C + 273.15)
+                   + math.log(resistance / r0_ohms) / beta)) - 273.15
+    if not -10 <= temp <= 60:
+        raise ValueError("NTC reading outside expected aquarium range")
+    return temp
+
+
 def buffer_reference_ph(kind, temperature_c):
-    """Interpolate the expected pH of a named calibration buffer at liquid temp."""
-    if kind not in PH_BUFFER_TABLE:
-        raise ValueError("Unsupported pH buffer")
-    if not math.isfinite(temperature_c) or not 0 <= temperature_c <= 50:
-        raise ValueError("Buffer temperature must be 0–50 °C")
-    points = PH_BUFFER_TABLE[kind]
+    """Return the expected pH of the *actual matching buffer* at its temperature."""
+    points = PH_BUFFER_TABLE.get(kind)
+    if points is None:
+        raise ValueError("Unsupported buffer (use pH 4.01 or 6.86)")
+    if not math.isfinite(temperature_c) or not points[0][0] <= temperature_c <= points[-1][0]:
+        raise ValueError("Buffer temperature outside reference chart")
     for (t0, p0), (t1, p1) in zip(points, points[1:]):
         if t0 <= temperature_c <= t1:
             return p0 + (p1 - p0) * (temperature_c - t0) / (t1 - t0)
-    raise ValueError("No buffer reference for this temperature")
+    raise ValueError("No buffer pH reference for temperature")
 
 
-def validate_ph_three_points(v401, v686, v918, p401, p686, p918):
-    """Reject crossed, saturated, non-monotonic, or near-identical references."""
-    values = (v401, v686, v918, p401, p686, p918)
-    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
-        raise ValueError("Three finite buffer readings are required")
-    if not all(0.02 < v < 4.095 for v in (v401, v686, v918)):
-        raise ValueError("Buffer voltages outside safe ADC range")
-    if not (3.5 < p401 < 4.5 and 6.5 < p686 < 7.2 and 8.7 < p918 < 9.6):
-        raise ValueError("Invalid buffer reference pH")
-    d1 = v686 - v401
-    d2 = v918 - v686
-    if abs(d1) < 0.03 or abs(d2) < 0.03 or d1 * d2 <= 0:
-        raise ValueError("pH electrode response must be monotonic with >=0.03 V per interval")
+def calibrated_ph_from_points(volts, ph_a, volts_a, ph_b, volts_b):
+    """Linear pH from two valid calibration pairs, no invented neutral anchor."""
+    values = (volts, ph_a, volts_a, ph_b, volts_b)
+    if not all(isinstance(x, (int, float)) and math.isfinite(x) for x in values):
+        raise ValueError("Invalid pH calibration")
+    if not 0 <= ph_a <= 14 or not 0 <= ph_b <= 14 or ph_a == ph_b:
+        raise ValueError("Invalid buffer pH")
+    if not 0.02 < volts_a < 4.096 or not 0.02 < volts_b < 4.096:
+        raise ValueError("Invalid buffer voltage")
+    if abs(volts_b - volts_a) < 0.03:
+        raise ValueError("pH calibration voltages too close")
+    ph = ph_a + (volts - volts_a) * (ph_b - ph_a) / (volts_b - volts_a)
+    if not 0 <= ph <= 14:
+        raise ValueError("pH outside physical range 0-14")
+    return ph
 
 
-def calibrated_ph_three_points(volts, v401, v686, v918,
-                                p401, p686, p918):
-    """Three measured buffers, piecewise linear between bracketing references.
+def temperature_compensated_ph_two_points(volts, v686, v401,
+                                           t686_c, t401_c, water_c):
+    """Compensate measured two-buffer electrode slope using calibrated A1 water temp.
 
-    Extrapolate from the nearest segment outside 4.01..9.18.
-    Values outside pH 0–14 are rejected, not artificially clipped.
+    Assumes electrode/amplifier slope approximately follows absolute temperature
+    (Nernst); this does not adjust aquarium chemistry to 25 C. The reference
+    solution pH values are looked up using the *buffer* temperatures.
     """
-    validate_ph_three_points(v401, v686, v918, p401, p686, p918)
-    if not math.isfinite(volts):
-        raise ValueError("Invalid pH ADC voltage")
-    fraction = (volts - v401) / (v686 - v401)
-    if fraction <= 1.0:
-        result = p401 + fraction * (p686 - p401)
-    else:
-        result = p686 + (volts - v686) / (v918 - v686) * (p918 - p686)
-    if not 0 <= result <= 14:
-        raise ValueError("pH estimate outside physical 0-14 range")
-    return result
+    temps = (t686_c, t401_c, water_c)
+    if not all(isinstance(t, (int, float)) and math.isfinite(t)
+               and 0 <= t <= 50 for t in temps):
+        raise ValueError("Calibrated A1 and valid 0-50 C buffer temperatures required")
+    p686 = buffer_reference_ph("ph686", t686_c)
+    p401 = buffer_reference_ph("ph401", t401_c)
+    base = calibrated_ph_from_points(volts, p686, v686, p401, v401)
+    calibration_kelvin = (t686_c + t401_c) / 2.0 + 273.15
+    water_kelvin = water_c + 273.15
+    ph = p686 + (base - p686) * calibration_kelvin / water_kelvin
+    if not 0 <= ph <= 14:
+        raise ValueError("Temperature-compensated pH outside 0-14")
+    return ph

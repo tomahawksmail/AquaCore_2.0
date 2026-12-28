@@ -32,7 +32,7 @@
             {% if session.get('role')|int != 1 %}disabled{% endif %}>
       <i class="mdi mdi-tune-variant" aria-hidden="true"></i> Calibrate sensors
     </button>
-    <p class="control-disclaimer">Temperature calibration requires the 10k B3950 thermistor divider on A1. pH requires certified 7.00 and 4.00 buffer solutions on A0.</p>
+    <p class="control-disclaimer">Temperature calibration requires the 10k B3950 thermistor divider on A1. pH uses pH 6.86 and 4.01 buffers on A0.</p>
   </section>
   <section class="card settings-card">
     <div class="settings-section-head">
@@ -314,7 +314,8 @@
   <div class="fertilizer-modal-content">
     <div class="fertilizer-modal-heading">
       <div>
-        <h2 id="fertilizer-dialog-title"><i class="mdi mdi-flask-outline" aria-hidden="true"></i> Pump calibration</h2>
+        <p class="fertilizer-modal-eyebrow"><i class="mdi mdi-water-pump" aria-hidden="true"></i> PUMP CALIBRATION</p>
+        <h2 id="fertilizer-dialog-title"><i class="mdi mdi-flask-outline" aria-hidden="true"></i> Pump 1 · Bottle A calibration</h2>
         <p id="fertilizer-calibration-rate" class="control-state">
           {% if fertilizer.ml_per_second %}
             Calibrated: {{'%.3f'|format(fertilizer.ml_per_second|float)}} ml/sec
@@ -330,6 +331,16 @@
       Prime the pump and direct its outlet into a measuring cup, <strong>not the aquarium</strong>.
       Run the test, then enter the collected volume. Never save an uncompleted test.
     </p>
+    <div class="fertilizer-calibration-steps" aria-label="Calibration steps">
+      <div class="fertilizer-calibration-step">
+        <span class="fertilizer-calibration-step-number" aria-hidden="true">1</span>
+        <div><strong>Run a timed test</strong><small>Prime with water, choose the duration and collect the outlet flow in a measuring cup.</small></div>
+      </div>
+      <div class="fertilizer-calibration-step">
+        <span class="fertilizer-calibration-step-number" aria-hidden="true">2</span>
+        <div><strong>Measure and save</strong><small>After the relay confirms completion, enter the collected ml and save the new ml/sec rate.</small></div>
+      </div>
+    </div>
     <div class="fertilizer-modal-inputs">
       <label for="fertilizer-calibration-seconds">
         Test duration (seconds)
@@ -369,6 +380,7 @@
   <div class="fertilizer-modal-content">
     <div class="fertilizer-modal-heading">
       <div>
+        <p class="fertilizer-modal-eyebrow"><i class="mdi mdi-water-pump" aria-hidden="true"></i> PUMP CALIBRATION</p>
         <h2 id="fertilizer2-dialog-title"><i class="mdi mdi-flask-outline" aria-hidden="true"></i> Pump 2 · Bottle B calibration</h2>
         <p id="fertilizer2-calibration-rate" class="control-state">
           {% if fertilizer2.ml_per_second %}
@@ -385,6 +397,16 @@
       Prime the pump and direct its outlet into a measuring cup, <strong>not the aquarium</strong>.
       Run the test, then enter the collected volume. Never save an uncompleted test.
     </p>
+    <div class="fertilizer-calibration-steps" aria-label="Calibration steps">
+      <div class="fertilizer-calibration-step">
+        <span class="fertilizer-calibration-step-number" aria-hidden="true">1</span>
+        <div><strong>Run a timed test</strong><small>Prime with water, choose the duration and collect the outlet flow in a measuring cup.</small></div>
+      </div>
+      <div class="fertilizer-calibration-step">
+        <span class="fertilizer-calibration-step-number" aria-hidden="true">2</span>
+        <div><strong>Measure and save</strong><small>After the relay confirms completion, enter the collected ml and save the new ml/sec rate.</small></div>
+      </div>
+    </div>
     <div class="fertilizer-modal-inputs">
       <label for="fertilizer2-calibration-seconds">
         Test duration (seconds)
@@ -464,6 +486,21 @@
           <span class="sensor-panel-icon"><i class="mdi mdi-thermometer-water" aria-hidden="true"></i></span>
           <div><h3>Temperature calibration</h3><p>NTC 10K B3950 · Channel A1</p></div>
         </div>
+        <div class="sensor-guided-card">
+          <div class="sensor-step-heading"><span class="sensor-step-bubble"><i class="mdi mdi-cog-outline" aria-hidden="true"></i></span><div><strong>A1 thermistor hardware settings</strong><small>Stored in MariaDB, not in service environment variables</small></div></div>
+          <label class="sensor-field sensor-auto-temp-label" for="sensor-ntc-enabled">
+            <input id="sensor-ntc-enabled" type="checkbox">
+            <span>Enable A1 NTC (only after the thermistor and 10 kΩ resistor are installed)</span>
+          </label>
+          <label class="sensor-field" for="sensor-ntc-supply"><span>NTC voltage divider supply (V)</span>
+            <input id="sensor-ntc-supply" type="number" min="3.0" max="3.6" step="0.01" value="3.30" required>
+          </label>
+          <div class="sensor-capture-controls">
+            <button type="button" id="sensor-save-ntc-settings" class="outline sensor-capture-button"><i class="mdi mdi-content-save-outline" aria-hidden="true"></i> Save A1 hardware settings</button>
+            <span id="sensor-ntc-config-status" class="sensor-capture-value" aria-live="polite">NTC disabled until installed</span>
+          </div>
+          <p class="sensor-hint">The ADS1115 and PH-4502C remain powered by 5 V. Only the NTC divider uses 3.3 V: fixed 10 kΩ resistor from 3.3 V to A1, and NTC from A1 to GND. Leave disabled until installed.</p>
+        </div>
         <div class="sensor-readings-grid">
           <div class="sensor-live-readout"><span>Live voltage</span><strong id="sensor-live-a1">—</strong><small id="sensor-voltage-error-a1" class="sensor-voltage-error" aria-live="off"></small><small>A1 · raw sensor input</small></div>
           <div class="sensor-live-readout"><span>Sensor temperature</span><strong id="sensor-live-temp">—</strong><small>Current saved correction applied</small></div>
@@ -481,30 +518,40 @@
             <input id="sensor-temp-reference" type="number" min="5" max="40" step="0.01" placeholder="22.50" required>
           </label>
         </div>
-        <p class="sensor-hint"><i class="mdi mdi-alert-circle-outline" aria-hidden="true"></i> Requires NTC_ENABLED=1 and the proper 10k resistor divider on A1. If the probe is not installed, no temperature reading is assumed.</p>
+        <p class="sensor-hint"><i class="mdi mdi-alert-circle-outline" aria-hidden="true"></i> A1 is disabled in MariaDB until you explicitly enable it after wiring. Calibrate it against your thermometer before using pH temperature compensation.</p>
       </section>
 
       <section class="sensor-tab-panel" id="sensor-panel-ph" role="tabpanel" aria-labelledby="sensor-tab-ph" hidden>
         <div class="sensor-panel-intro">
           <span class="sensor-panel-icon"><i class="mdi mdi-flask-outline" aria-hidden="true"></i></span>
-          <div><h3>Three-buffer pH calibration</h3><p>pH electrode · Channel A0 · 4.01 / 6.86 / 9.18</p></div>
+          <div><h3>Two-buffer pH calibration</h3><p>pH electrode · Channel A0 · 6.86 / 4.01</p></div>
         </div>
         <div class="sensor-readings-grid">
           <div class="sensor-live-readout"><span>Live electrode voltage</span><strong id="sensor-live-a0">—</strong><small id="sensor-voltage-error-a0" class="sensor-voltage-error" aria-live="off"></small><small>A0 · refreshed every 0.5 s</small></div>
-          <div class="sensor-live-readout"><span>Current pH estimate</span><strong id="sensor-live-ph">—</strong><small>Uses the previously saved calibration</small></div>
+          <div class="sensor-live-readout"><span>Current pH reading</span><strong id="sensor-live-ph">—</strong><small>Median of up to 5 recent readings · saved calibration</small></div>
         </div>
+        <p class="sensor-hint">Initial two-buffer references: 2.540 V = pH 6.86 and 3.040 V = pH 4.01 at assumed 25°C. Current saved voltages are displayed above when you open calibration.
+          The calibrated A1 sensor supplies actual aquarium temperature for automatic pH compensation.
+          Recalibrate with both probes immersed in the same buffer to capture its actual temperature.
+          Do not use a pH result for automatic CO₂ or dosing before validating it with fresh buffers.</p>
+        <p id="sensor-ph-atc-status" class="sensor-hint">Live pH temperature compensation: checking A1…</p>
         <div class="sensor-guided-card sensor-temperature-card">
-          <div class="sensor-step-heading"><span class="sensor-step-bubble"><i class="mdi mdi-thermometer" aria-hidden="true"></i></span><div><strong>Buffer liquid temperature</strong><small>Measure the current glass with your aquarium thermometer</small></div></div>
-          <label class="sensor-field" for="sensor-ph-liquid-temp"><span>Measured liquid temperature (°C)</span>
+          <div class="sensor-step-heading"><span class="sensor-step-bubble"><i class="mdi mdi-thermometer" aria-hidden="true"></i></span><div><strong>Buffer liquid temperature</strong><small>Choose how to measure each calibration glass</small></div></div>
+          <label class="sensor-field" for="sensor-ph-liquid-temp"><span>Manual buffer temperature (°C)</span>
             <input id="sensor-ph-liquid-temp" type="number" min="0" max="50" step="0.1" placeholder="22.5" required>
           </label>
-          <p class="sensor-hint">One temperature entry is shared by all three buttons. Change it before the next capture if the liquid temperature differs.</p>
+          <label class="sensor-field sensor-auto-temp-label" for="sensor-ph-auto-temperature">
+            <input id="sensor-ph-auto-temperature" type="checkbox" disabled>
+            <span>Use A1 NTC temperature instead (both probes in the SAME buffer)</span>
+          </label>
+          <p class="sensor-hint" id="sensor-ph-ntc-status">Checking A1 temperature availability…</p>
+          <p class="sensor-hint">By default, enter the temperature of each calibration glass manually. Only check A1 when the pH electrode and the NTC are immersed together in that glass. A1 must be calibrated first.</p>
         </div>
         <div class="sensor-progress-heading">
-          <div><strong>Capture your three reference buffers</strong><small>Rinse the electrode between each glass. Wait for stable voltage before capture.</small></div>
-          <span id="sensor-ph-progress">0 of 3 captured</span>
+          <div><strong>Capture both reference buffers</strong><small>Rinse the electrode between each glass. Wait for stable voltage before capture.</small></div>
+          <span id="sensor-ph-progress">0 of 2 captured</span>
         </div>
-        <progress id="sensor-ph-progress-bar" class="sensor-ph-progress-bar" value="0" max="3" aria-label="pH buffers captured">0 of 3</progress>
+        <progress id="sensor-ph-progress-bar" class="sensor-ph-progress-bar" value="0" max="2" aria-label="pH buffers captured">0 of 2</progress>
         <div class="sensor-buffer-rows">
           <div class="sensor-buffer-card" id="sensor-buffer-ph686">
             <div class="sensor-buffer-heading"><span class="sensor-step-bubble">01</span><div><strong>pH 6.86 <small>first</small></strong><span>Near-neutral reference buffer</span></div><span class="sensor-buffer-state" id="sensor-state-ph686">Not captured</span></div>
@@ -520,15 +567,8 @@
               <span id="sensor-voltage-ph401" class="sensor-capture-value">— V · waiting for capture</span>
             </div>
           </div>
-          <div class="sensor-buffer-card" id="sensor-buffer-ph918">
-            <div class="sensor-buffer-heading"><span class="sensor-step-bubble">03</span><div><strong>pH 9.18</strong><span>Alkaline reference buffer</span></div><span class="sensor-buffer-state" id="sensor-state-ph918">Not captured</span></div>
-            <div class="sensor-capture-controls">
-              <button type="button" id="sensor-capture-ph918" class="outline sensor-capture-button"><i class="mdi mdi-crosshairs-gps" aria-hidden="true"></i> Capture 9.18</button>
-              <span id="sensor-voltage-ph918" class="sensor-capture-value">— V · waiting for capture</span>
-            </div>
-          </div>
         </div>
-        <p class="sensor-hint"><i class="mdi mdi-shield-check-outline" aria-hidden="true"></i> Capture all three buffers to enable Save. Each reading must be less than 15 minutes old, and failed saves preserve your previous calibration.</p>
+        <p class="sensor-hint"><i class="mdi mdi-shield-check-outline" aria-hidden="true"></i> Capture both buffers to enable Save. Each reading must be less than 15 minutes old, and failed saves preserve your previous calibration.</p>
       </section>
     </div>
 
@@ -545,12 +585,12 @@
     </footer>
   </div>
 </dialog>
-<script defer src="{{ url_for('static', filename='sensor-calibration.js', v='20261112-live-lifecycle-v6') }}"></script>
+<script defer src="{{ url_for('static', filename='sensor-calibration.js', v='20261116-ph-two-buffer-a1') }}"></script>
 <script>window.AQUACORE_CSRF = {{ csrf_token()|tojson }};</script>
 <script defer src="{{ url_for('static', filename='controls.js') }}"></script>
-<script defer src="{{ url_for('static', filename='fertilizer-manual2.js', v='20261109-close-after-save-v1') }}"></script>
+<script defer src="{{ url_for('static', filename='fertilizer-manual2.js', v='20261118-pump-calibration-parity-v1') }}"></script>
 <script defer src="{{ url_for('static', filename='fertilizer-weekly2.js', v='20261109-bottle-b-confirm-v1') }}"></script>
 <script defer src="{{ url_for('static', filename='fertilizer-weekly.js', v='20261109-verified-save') }}"></script>
 <script defer src="{{ url_for('static', filename='settings-autosave.js', v='20261104-calibration-modal') }}"></script>
-<script defer src="{{ url_for('static', filename='fertilizer-manual.js', v='20261109-close-after-save-v1') }}"></script>
+<script defer src="{{ url_for('static', filename='fertilizer-manual.js', v='20261118-pump-calibration-parity-v1') }}"></script>
 {% endblock %}

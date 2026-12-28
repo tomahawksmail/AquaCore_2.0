@@ -7,12 +7,21 @@
   const byId = id => document.getElementById(id);
   const status = byId('sensor-calibration-status');
   const existing = byId('sensor-existing');
-  const bufferNames = ['ph918', 'ph401', 'ph686'];
-  const bufferLabels = {ph918:'9.18', ph401:'4.01', ph686:'6.86'};
+  const bufferNames = ['ph686', 'ph401'];
+  const bufferLabels = {ph401:'4.01', ph686:'6.86'};
   const tabs = ['tds', 'temp', 'ph'];
   let timer = null, inFlight = false, captureBusy = false;
   let snapshot = null, settings = null, activeTab = 'tds';
   let captured = {};
+  // Only smooth the *pH estimate*, never the raw A0 voltage required for
+  // observing probe stabilization or capturing reference buffers.
+  const livePhWindow = [];
+  const median = values => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const center = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[center] :
+      (sorted[center - 1] + sorted[center]) / 2;
+  };
   const setStatus = (message, state = 'idle') => {
     status.textContent = message;
     status.dataset.state = state;
@@ -22,7 +31,16 @@
     const input = byId('sensor-temp-reference');
     byId('sensor-save-temp').disabled = captureBusy || !temperatureCaptured ||
       !input.value.trim() || !input.checkValidity();
+    byId('sensor-capture-temp').disabled = captureBusy || !Boolean(settings?.ntc_enabled);
   };
+  const autoBufferTemp = byId('sensor-ph-auto-temperature');
+  const manualBufferTemp = byId('sensor-ph-liquid-temp');
+  const syncBufferTemperatureMode = () => {
+    manualBufferTemp.disabled = autoBufferTemp.checked;
+    manualBufferTemp.required = !autoBufferTemp.checked;
+  };
+  autoBufferTemp.addEventListener('change', syncBufferTemperatureMode);
+  syncBufferTemperatureMode();
 
   const api = async (path, payload) => {
     // Live requests must never leave the dialog stuck displaying "Reading…".
@@ -57,6 +75,7 @@
     activeTab = name;
     if (changed) {
       snapshot = null;
+      livePhWindow.length = 0;
       const channel = {tds:'a3', temp:'a1', ph:'a0'}[name];
       byId('sensor-live-' + channel).textContent = 'Reading…';
       byId('sensor-voltage-error-' + channel).textContent = '';
@@ -74,7 +93,7 @@
     }
     const scroller = modal.querySelector('.sensor-dialog-scroll');
     if (scroller) scroller.scrollTop = 0;
-    setStatus(tab === 'ph' ? 'Start with pH 6.86, then 4.01 and 9.18.' :
+    setStatus(tab === 'ph' ? 'Capture pH 6.86, then 4.01 with measured buffer temperature.' :
       tab === 'temp' ? 'Capture A1, then enter your glass thermometer reading.' :
       'View the live TDS estimate and adjust the factor if needed.');
     render();
@@ -99,20 +118,20 @@
   const setCaptureBusy = busy => {
     captureBusy = busy;
     for (const name of bufferNames) byId('sensor-capture-' + name).disabled = busy;
-    byId('sensor-capture-temp').disabled = busy;
+    byId('sensor-capture-temp').disabled = busy || !Boolean(settings?.ntc_enabled);
     updatePhSave();
     updateTempSave();
   };
 
   const updatePhSave = () => {
     const count = bufferNames.filter(name => Boolean(captured[name])).length;
-    byId('sensor-ph-progress').textContent = count + ' of 3 captured';
+    byId('sensor-ph-progress').textContent = count + ' of 2 captured';
     byId('sensor-ph-progress-bar').value = count;
     for (const name of bufferNames) {
       byId('sensor-buffer-' + name).classList.toggle('is-captured', Boolean(captured[name]));
       byId('sensor-state-' + name).textContent = captured[name] ? '✓ Captured' : 'Not captured';
     }
-    byId('sensor-save-ph').disabled = captureBusy || count !== 3;
+    byId('sensor-save-ph').disabled = captureBusy || count !== 2;
   };
 
   const render = () => {
@@ -129,24 +148,42 @@
       el.title = error;
       byId('sensor-voltage-error-' + channel).textContent = error;
     }
-    const tempFactor = Number(settings?.temp_factor ?? 1);
-    const calibratedTemp = snapshot.temp_raw == null ? null :
-      snapshot.temp_raw * tempFactor + Number(settings?.temp_offset_c ?? snapshot.temp_offset_c ?? 0);
+    const calibratedTemp = snapshot.ph_temperature_c;
     byId('sensor-live-temp').textContent = calibratedTemp == null ||
       !Number.isFinite(calibratedTemp) ?
       (snapshot.ntc_enabled ? 'A1 unavailable' : 'NTC disabled') :
       calibratedTemp.toFixed(2) + ' °C';
 
-    const ph = snapshot.ph_raw == null ? null :
-      7 + (snapshot.ph_raw - 7) * Number(settings?.ph_factor ?? 1);
+    const ph = livePhWindow.length ? median(livePhWindow) : null;
     byId('sensor-live-ph').textContent = ph == null || !Number.isFinite(ph) ?
-      'Not calibrated' : ph.toFixed(2) + ' pH';
+      'Unavailable (A1 required)' : ph.toFixed(2) + ' pH';
+    if (activeTab === 'ph') {
+      const a1Ready = Boolean(snapshot.ntc_enabled && settings?.temp_updated_at &&
+        snapshot.ph_temperature_c != null && Number.isFinite(Number(snapshot.ph_temperature_c)));
+      autoBufferTemp.disabled = !a1Ready;
+      if (!a1Ready && autoBufferTemp.checked) {
+        autoBufferTemp.checked = false;
+        syncBufferTemperatureMode();
+      }
+      const t = a1Ready ? Number(snapshot.ph_temperature_c).toFixed(2) + '°C' : null;
+      byId('sensor-ph-ntc-status').textContent = a1Ready ?
+        ('A1 ready: ' + t + '. Select A1 only when BOTH probes are in this buffer.') :
+        ('A1 not ready: ' + (snapshot.ph_temperature_note || 'calibrate A1 first') +
+         '. Enter the buffer temperature manually.');
+      byId('sensor-ph-atc-status').textContent =
+        snapshot.ph_temperature_compensated ?
+          ('Two-buffer pH: automatic A1 compensation ON at ' + t + '.') :
+          ('Two-buffer pH unavailable until A1 temperature is calibrated. ' +
+           (snapshot.ph_temperature_note || ''));
+
+    }
 
     const factorField = byId('sensor-factor-tds_factor');
     const factor = factorField.value.trim() ? Number(factorField.value) : NaN;
-    const tdsTemp = calibratedTemp != null && Number.isFinite(calibratedTemp) ?
-      calibratedTemp : snapshot.fallback_temperature_c;
-    if (!valid(volts.a3)) {
+    const tdsTemp = snapshot.ph_temperature_c;
+    if (!valid(tdsTemp)) {
+      byId('sensor-live-tds').textContent = 'Calibrated A1 temperature required';
+    } else if (!valid(volts.a3)) {
       byId('sensor-live-tds').textContent = 'TDS voltage unavailable';
     } else {
       const normalized = Math.max(0, Number(volts.a3)) / (1 + 0.02 * (tdsTemp - 25));
@@ -169,6 +206,16 @@
       const result = await api('/live?channel=' + activeChannel);
       if (!modal.open || requestedTab !== activeTab) return; // stale tab response
       snapshot = result;
+      if (activeChannel === 'a0') {
+        const rawPh = Number(result.ph_raw);
+        const ph = result.ph_raw == null ? NaN : rawPh;
+        if (Number.isFinite(ph) && ph >= 0 && ph <= 14) {
+          livePhWindow.push(ph);
+          if (livePhWindow.length > 5) livePhWindow.shift();
+        } else {
+          livePhWindow.length = 0;
+        }
+      }
       render();
       const errors = snapshot.voltage_errors || {};
       const activeError = errors[activeChannel];
@@ -180,6 +227,7 @@
     } catch (error) {
       if (!modal.open || requestedTab !== activeTab) return;
       snapshot = null;
+      if (activeChannel === 'a0') livePhWindow.length = 0;
       byId('sensor-live-' + activeChannel).textContent = 'Read failed';
       byId('sensor-voltage-error-' + activeChannel).textContent = error.message;
       byId('sensor-live-updated').textContent =
@@ -199,14 +247,22 @@
 
   const present = async () => {
     settings = await api('');
+    const ntcEnabled = Boolean(Number(settings.ntc_enabled ?? 0));
+    byId('sensor-ntc-enabled').checked = ntcEnabled;
+    byId('sensor-ntc-supply').value =
+      Number(settings.ntc_supply_v ?? 3.3).toFixed(2);
+    byId('sensor-ntc-config-status').textContent = ntcEnabled ?
+      'A1 enabled; calibrate temperature if needed' :
+      'A1 disabled until the thermistor is installed';
+    updateTempSave();
     byId('sensor-factor-tds_factor').value =
       Number(settings.tds_factor ?? 0.2626).toString();
-    const calibrated3 = bufferNames.every(name => settings[name + '_voltage'] != null);
-    const legacy = settings.ph7_voltage != null && settings.ph4_voltage != null;
-    existing.textContent = 'pH: ' + (calibrated3 ? 'three-buffer calibrated' :
-      legacy ? 'legacy 7.00/4.00 calibrated' : 'not calibrated') +
-      ' · Temperature offset: ' + Number(settings.temp_offset_c ?? 0).toFixed(2) +
-      ' °C · TDS factor: ' + Number(settings.tds_factor ?? 0.2626);
+    const calibrated2 = bufferNames.every(name => settings[name + '_voltage'] != null);
+    existing.textContent = 'pH: ' + (calibrated2 ?
+      'two-buffer 6.86 / 4.01, A1 temperature compensated' : 'not calibrated') +
+      ' · A0: 6.86=' + Number(settings.ph686_voltage ?? 2.54).toFixed(3) +
+      ' V; 4.01=' + Number(settings.ph401_voltage ?? 3.04).toFixed(3) +
+      ' V · TDS factor: ' + Number(settings.tds_factor ?? 0.2626);
     for (const name of bufferNames) {
       if (captured[name]) continue;
       const volts = settings[name + '_voltage'];
@@ -232,6 +288,7 @@
       window.clearInterval(timer);
       timer = null;
       snapshot = null;
+      livePhWindow.length = 0;
     }
   };
   const dialogObserver = new MutationObserver(syncLivePolling);
@@ -245,6 +302,9 @@
       setStatus('');
       captured = {};
       temperatureCaptured = false;
+      livePhWindow.length = 0;
+      autoBufferTemp.checked = false;
+      syncBufferTemperatureMode();
       for (const name of bufferNames) {
         byId('sensor-voltage-' + name).textContent = '— V · waiting for capture';
       }
@@ -282,6 +342,35 @@
       });
     } catch (error) { setStatus('TDS not saved: ' + error.message, 'error'); }
     finally { save.disabled = false; }
+  });
+
+  byId('sensor-save-ntc-settings').addEventListener('click', async () => {
+    const input = byId('sensor-ntc-supply');
+    const supply_v = Number(input.value);
+    const enabled = byId('sensor-ntc-enabled').checked;
+    if (!input.value.trim() || !Number.isFinite(supply_v) ||
+        supply_v < 3.0 || supply_v > 3.6) {
+      input.reportValidity();
+      setStatus('Enter the measured 3.3 V NTC divider supply (3.0–3.6 V).', 'error');
+      return;
+    }
+    const button = byId('sensor-save-ntc-settings');
+    button.disabled = true;
+    try {
+      await api('/ntc-settings', {enabled, supply_v});
+      temperatureCaptured = false;
+      byId('sensor-voltage-temp').textContent = 'No reading captured';
+      await present();
+      byId('sensor-ntc-config-status').textContent = enabled ?
+        'A1 enabled in MariaDB · calibrate with a thermometer' :
+        'A1 disabled in MariaDB · safe until installed';
+      setStatus('A1 hardware settings saved to MariaDB. ' +
+        (enabled ? 'Calibrate temperature before using pH ATC.' : 'Temperature sensor remains off.'),
+        'saved');
+      void refreshLive();
+    } catch (error) {
+      setStatus('A1 hardware settings NOT saved: ' + error.message, 'error');
+    } finally { button.disabled = false; }
   });
 
   byId('sensor-capture-temp').addEventListener('click', async () => {
@@ -323,22 +412,30 @@
   for (const name of bufferNames) {
     const button = byId('sensor-capture-' + name);
     button.addEventListener('click', async () => {
-      const field = byId('sensor-ph-liquid-temp');
+      const field = manualBufferTemp;
+      const ntc = autoBufferTemp.checked;
       const temp = Number(field.value);
-      if (!field.value.trim() || !Number.isFinite(temp) || temp < 0 || temp > 50) {
+      if (!ntc && (!field.value.trim() || !Number.isFinite(temp) || temp < 0 || temp > 50)) {
         field.reportValidity();
-        setStatus('Enter the current liquid temperature measured by your glass thermometer.');
+        setStatus('Enter the actual temperature of the buffer solution.');
         return;
       }
+      const payload = ntc ?
+        {kind:name, temperature_source:'ntc'} :
+        {kind:name, temperature_source:'manual', temperature_c:temp};
       setCaptureBusy(true);
-      setStatus('Capturing stable pH ' + bufferLabels[name] +
-        ' voltage at ' + temp.toFixed(1) + ' °C…', 'saving');
+      setStatus('Capturing pH ' + bufferLabels[name] + (ntc ?
+        ' using calibrated A1 in the same buffer…' :
+        ' at ' + temp.toFixed(1) + '°C (manual reference)…'), 'saving');
       try {
-        const data = await api('/sample', {kind:name, temperature_c:temp});
+        const data = await api('/sample', payload);
         captured[name] = data;
-        byId('sensor-voltage-' + name).textContent = describeCapture(name, data);
-        setStatus('Captured pH ' + bufferLabels[name] +
-          '. Rinse the electrode before the next buffer.', 'saved');
+        byId('sensor-voltage-' + name).textContent = describeCapture(name, data) +
+          ' · ' + (data.temperature_source === 'ntc' ? 'A1 NTC' : 'manual temperature');
+        setStatus('Captured pH ' + bufferLabels[name] + ' at ' +
+          Number(data.temperature_c).toFixed(2) + '°C (' +
+          (data.temperature_source === 'ntc' ? 'A1' : 'manual') +
+          '). Rinse the electrode before the next buffer.', 'saved');
       } catch (error) {
         delete captured[name];
         setStatus('pH ' + bufferLabels[name] + ' capture failed: ' + error.message, 'error');
@@ -350,20 +447,20 @@
 
   byId('sensor-save-ph').addEventListener('click', async () => {
     if (bufferNames.some(name => !captured[name])) {
-      setStatus('Capture all three buffers before saving.');
+      setStatus('Capture both buffers before saving.');
       return;
     }
     const button = byId('sensor-save-ph'); button.disabled = true;
     setCaptureBusy(true);
-    setStatus('Saving three-point pH calibration…', 'saving');
+    setStatus('Saving two-point pH calibration…', 'saving');
     try {
-      const data = await api('/save', {kind:'ph3'});
+      const data = await api('/save', {kind:'ph2'});
       captured = {};
+      livePhWindow.length = 0;
       setStatus('pH calibration saved: ' +
-        '4.01 = ' + data.ph401_voltage.toFixed(5) + ' V; ' +
         '6.86 = ' + data.ph686_voltage.toFixed(5) + ' V; ' +
-        '9.18 = ' + data.ph918_voltage.toFixed(5) +
-        ' V. The collector will use the new curve on its next sample.', 'saved');
+        '4.01 = ' + data.ph401_voltage.toFixed(5) +
+        ' V. The collector will use A1 temperature compensation on its next sample.', 'saved');
       await present().catch(error => {
         setStatus('Saved, but details could not be refreshed: ' + error.message, 'saved');
       });
