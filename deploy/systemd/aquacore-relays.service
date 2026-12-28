@@ -1,7 +1,7 @@
 [Unit]
 Description=AquaCore hardware relays using libgpiod 2
 Wants=network-online.target
-After=network-online.target mariadb.service aquacore-scheduler.service
+After=network-online.target mariadb.service
 
 [Service]
 # GPIO mapping (gpiochip1): CO2=256 / PI0 / header 29, Oxygen=262, Main=229,

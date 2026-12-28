@@ -50,8 +50,6 @@ because Pump 2 (PH7/pin 19) unexpectedly ran during a previous reboot.
 - [Telegram setup and access control](deploy/TELEGRAM.md)
 - [Fresh MariaDB installation only](deploy/EMPTY_DATABASE_RELEASE.md)
 - [Hardware health checks](deploy/check_health.sh)
-- [Safe in-place update and all-relay boot self-check](deploy/RELAY_CONTROLLER.md)
-- [Existing-system one-command updater](deploy/update_existing_safe.sh)
 
 ### Existing MariaDB installations
 
