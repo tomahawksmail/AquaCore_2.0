@@ -1,0 +1,16 @@
+[Unit]
+Description=AquaCore encrypted off-device MariaDB and service settings backup
+Wants=network-online.target
+After=network-online.target mariadb.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/aquacore
+EnvironmentFile=/etc/aquacore/backup.env
+ExecStart=/bin/bash /opt/aquacore/deploy/backup_offdevice.sh
+UMask=0077
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=full
+PrivateTmp=true
