@@ -50,7 +50,8 @@ class Pump2RebootSafetyTests(unittest.TestCase):
     def test_source_does_not_poll_pump2_until_armed_and_stable(self):
         source = (ROOT / "relay_controller.py").read_text(encoding="utf8")
         self.assertIn("disarm_for_new_worker()", source)
-        self.assertIn("if not is_armed():", source)
+        self.assertIn("armed = is_armed()", source)
+        self.assertIn("if not armed:", source)
         self.assertIn("pump2.off(status=\"interrupted\")", source)
         self.assertIn("elif time.monotonic() - worker_started >= PUMP2_STARTUP_LOCK_SECONDS:", source)
         self.assertIn("PUMP2_STARTUP_LOCK_SECONDS = 60", source)
