@@ -308,9 +308,12 @@ class FertilizerPump:
         if apply:
             # The freshly claimed line is initialized HIGH/OFF. A previous
             # interrupted run must never display as still running.
-            with database() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(
+            # A DB failure at boot must NOT prevent the worker from holding
+            # its already-claimed GPIO lines OFF during later preflight.
+            try:
+                with database() as connection:
+                    with connection.cursor() as cursor:
+                        cursor.execute(
                         f"UPDATE {self.table} SET fertilizer_pulse_state='interrupted',"
                         "fertilizer_pulse_finished_at=NOW(3) "
                         "WHERE fertilizer_pulse_state='running'"
@@ -327,6 +330,10 @@ class FertilizerPump:
                             "WHERE fertilizer_pulse_state IN ('queued','stop_requested') "
                             "OR fertilizer_manual_processed_id<fertilizer_manual_request_id"
                         )
+            except (pymysql.MySQLError, OSError, RuntimeError) as exc:
+                LOG.error("Cannot clear old pump %s state during startup: %s; "
+                          "all aquarium outputs remain OFF until preflight succeeds",
+                          self.table, exc)
 
     def sync_status(self):
         """Mirror commanded GPIO pump state to the existing status singleton.
