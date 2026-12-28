@@ -34,7 +34,11 @@ if [[ -n "$(runuser -u aquacore -- git -C "$DEST" status --porcelain --untracked
 fi
 
 say "Stop and disable all hardware relay control BEFORE updating code"
-systemctl disable --now aquacore-relays.service 2>/dev/null || true
+systemctl stop aquacore-relays.service || fail "Cannot stop hardware relay service"
+systemctl disable aquacore-relays.service 2>/dev/null || true
+if systemctl is-active --quiet aquacore-relays.service; then
+  fail "Relay worker is still active; no update permitted"
+fi
 rm -f /run/aquacore/relays-armed /run/aquacore/pump2-armed
 say "Temporarily stop scheduler to avoid mismatched code during upgrade"
 systemctl stop aquacore-scheduler.service 2>/dev/null || true
