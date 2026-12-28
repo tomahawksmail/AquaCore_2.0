@@ -28,6 +28,20 @@ pH calibration cutoff. The web visual is interactive SVG; Telegram sends
 a PNG with the same data, series colors and range shading. System metrics
 and pump charts are separate.
 
+## Disaster recovery — if the Orange Pi microSD fails
+
+**Source and fresh-install scripts are kept in this GitHub repository.**
+A replacement Armbian installation can install AquaCore from GitHub with
+`deploy/recover_fresh.sh`. With an encrypted off-device backup it can
+also restore historical MariaDB data, accounts, calibration, schedules
+and non-database settings; without a backup it builds a fresh **empty**
+database and asks you to create an administrator. **Secrets and live
+data are never committed to this public repository.**
+
+See **[ONE-SCRIPT MICROSD RECOVERY + ENCRYPTED BACKUPS](deploy/DISASTER_RECOVERY.md)**.
+The recovery script only enables non-actuating services by default,
+because Pump 2 (PH7/pin 19) unexpectedly ran during a previous reboot.
+
 ## Quick deployment references
 
 - [Native Armbian services and GPIO guidance](deploy/NATIVE_ARMBIAN.md)
