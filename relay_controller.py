@@ -220,6 +220,7 @@ class FertilizerPump:
         self.pulse_request_id = None
         self.generation = 0  # invalidate callbacks from an older pump pulse
         self.last_published = None  # status.fertilizer_pump_status, only in LIVE mode
+        self.created_at = time.monotonic()
         if apply:
             # The freshly claimed line is initialized HIGH/OFF. A previous
             # interrupted run must never display as still running.
@@ -323,6 +324,12 @@ class FertilizerPump:
         """Start one GPIO pulse after recording the relay worker's start."""
         if not self.apply:
             return
+        # Defense in depth: even a future new caller of activate() cannot
+        # bypass the per-worker manual arming and startup stability window.
+        if self.table == "fertilizer_pump2" and (
+                not is_armed() or
+                time.monotonic() - self.created_at < PUMP2_STARTUP_LOCK_SECONDS):
+            raise RuntimeError("Pump 2 disarmed or still in boot safety window")
         if not 0.25 <= float(duration) <= PUMP_MAX_SECONDS:
             raise ValueError("Unsafe fertilizer pulse duration")
         if request_id is not None:
@@ -563,6 +570,7 @@ def main():
                     "fail-OFF protection remains mandatory.")
     request=setup_pins(pins,args.apply)
     worker_started = time.monotonic()
+    pump2_armed_logged = None
     cooler_on = None
     cooler_thresholds = (COOLER_ON_C, COOLER_OFF_C)
     cooler_next_refresh = 0.0
@@ -582,7 +590,13 @@ def main():
             LOG.exception("Unable to synchronize fertilizer_pump_status")
         try:
             if pump2.apply:
-                if not is_armed():
+                armed = is_armed()
+                if armed != pump2_armed_logged:
+                    LOG.warning("Pump 2 %s; output remains OFF unless worker is "
+                                "stable and arm marker is valid",
+                                "ARMED" if armed else "DISARMED")
+                    pump2_armed_logged = armed
+                if not armed:
                     # Even if the arm file was removed mid-pulse, force OFF.
                     if pump2.active:
                         pump2.off(status="interrupted")
