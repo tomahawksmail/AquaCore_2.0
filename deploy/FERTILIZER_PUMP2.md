@@ -21,6 +21,19 @@ connecting the relay. PH9 / physical 26 remains spare.
 
 ## Safety
 
+**2026-12-27 reboot incident:** Pump 2 switched on while the Orange Pi was
+rebooting. **Physically disconnect Pump 2 power now** and follow
+[`PUMP2_REBOOT_SAFETY.md`](PUMP2_REBOOT_SAFETY.md) before reconnecting it.
+A software GPIO command cannot hold a booting/unpowered pin HIGH.
+
+**New runtime interlock:** Even when `PUMP2_ENABLED=1`, the relay worker
+disarms Pump 2 after *every* boot/service restart, blocks all Pump 2
+pulses for at least the first 60 seconds, and requires a root-only
+`/run/aquacore/pump2-armed` file created **after** hardware checks. The
+worker cancels any queued Pump 2 pulse left from before restart. This is
+additional protection, not a replacement for a fail-OFF relay circuit.
+
+
 - Each pump has an independent enable flag in `/etc/aquacore/web.env`: `PUMP1_ENABLED=1` (default, backward-compatible) and `PUMP2_ENABLED=0` (default). Set either to 0 to disable that pump's GPIO claim, automatic/manual dosing and calibration requests.
 - Keep `PUMP2_ENABLED=0` (default) until the relay and pin mapping are verified.
   In that state the new relay line is **not requested**, and Pump 2 manual
@@ -68,7 +81,12 @@ connecting the relay. PH9 / physical 26 remains spare.
    sudo systemctl restart aquacore-relays.service aquacore.service
    ```
 
-7. Calibrate Bottle B using its web calibration modal, with the outlet in a cup.
+7. Keep Pump 2 physically isolated. Test its GPIO HIGH/OFF state through
+   several power cycles and worker restarts. After it stays stable for 60
+   seconds, manually create the secure per-worker arming marker exactly as
+   described in [PUMP2_REBOOT_SAFETY.md](PUMP2_REBOOT_SAFETY.md). The
+   marker must be created again after every restart.
+8. Calibrate Bottle B using its web calibration modal, with the outlet in a cup.
    Set an independent dose, time, and weekday selection. Neither configuring
    the schedule nor clicking Save immediately actuates the pump.
 
