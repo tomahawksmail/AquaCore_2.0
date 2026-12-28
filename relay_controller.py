@@ -288,7 +288,7 @@ class FertilizerPump:
     Progress records describe GPIO commands, not measured liquid movement.
     The OFF timer runs independently of database and UI polling.
     """
-    def __init__(self, request, apply, *, table="options", pin=PUMP_PIN, status_field="fertilizer_pump_status"):
+    def __init__(self, request, apply, *, table="options", pin=PUMP_PIN, status_field="fertilizer_pump_status", activation_gate=None):
         if table not in ("options", "fertilizer_pump2"):
             raise ValueError("Invalid pump table")
         if status_field not in ("fertilizer_pump_status", "fertilizer_pump2_status"):
@@ -298,6 +298,7 @@ class FertilizerPump:
         self.status_field = status_field
         self.request = request
         self.apply = apply
+        self.activation_gate = activation_gate
         self.lock = threading.Lock()
         self.timer = None
         self.active = False
@@ -415,6 +416,8 @@ class FertilizerPump:
         """Start one GPIO pulse after recording the relay worker's start."""
         if not self.apply:
             return
+        if self.activation_gate is not None and not self.activation_gate():
+            raise RuntimeError("Aquarium equipment disarmed or preflight incomplete")
         # Defense in depth: even a future new caller of activate() cannot
         # bypass the per-worker manual arming and startup stability window.
         if self.table == "fertilizer_pump2" and (
@@ -668,10 +671,14 @@ def main():
     cooler_on = None
     cooler_thresholds = (COOLER_ON_C, COOLER_OFF_C)
     cooler_next_refresh = 0.0
-    pump = FertilizerPump(request, args.apply and pump_enabled(1))
+    allow_pump_activation = lambda: boot_gate.permitted(
+        is_armed(RELAY_ARM_FILE) if args.apply else False)
+    pump = FertilizerPump(request, args.apply and pump_enabled(1),
+                          activation_gate=allow_pump_activation)
     pump2 = FertilizerPump(request, args.apply and pump_enabled(2),
                            table="fertilizer_pump2", pin=PUMP2_PIN,
-                           status_field="fertilizer_pump2_status")
+                           status_field="fertilizer_pump2_status",
+                           activation_gate=allow_pump_activation)
     try:
       while RUNNING:
         # Keep CPU cooling independent of aquarium arming. On an unknown CPU
