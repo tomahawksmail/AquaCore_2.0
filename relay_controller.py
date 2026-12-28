@@ -9,6 +9,7 @@ import argparse
 import logging
 import os
 import signal
+import subprocess
 import threading
 from datetime import datetime
 import gpiod
@@ -50,6 +51,89 @@ PUMP_PIN = (23, 230)    # Pump 1 / PH6 / physical pin 23; active-low
 PUMP2_PIN = (19, 231)   # Pump 2 / PH7 / physical pin 19; verify SPI overlay and wiring
 PUMP_MAX_SECONDS = 60
 PUMP2_STARTUP_LOCK_SECONDS = 60  # additionally block arming during worker startup
+RELAY_BOOT_WAIT_SECONDS = 60  # minimum safe-hold after start or preflight failure
+RELAY_PREFLIGHT_READS = 3
+RELAY_ARM_FILE = "/run/aquacore/relays-armed"
+
+def relay_auto_resume():
+    """Default manual arming: a healthy boot cannot unexpectedly energize loads."""
+    return os.getenv("RELAY_AUTO_RESUME", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+class RelayStartupGate:
+    """Require continuous healthy checks and a minimum stable OFF interval.
+
+    This is a userspace interlock; it has no effect before the GPIO line is
+    claimed, during bootloader activity, or when Linux/power is unavailable.
+    """
+    def __init__(self, auto_resume=False, started=None):
+        self.auto_resume = auto_resume
+        self.since = time.monotonic() if started is None else started
+        self.healthy_reads = 0
+
+    def healthy(self):
+        self.healthy_reads += 1
+
+    def fault(self, now=None):
+        self.since = time.monotonic() if now is None else now
+        self.healthy_reads = 0
+
+    def ready(self, now=None):
+        now = time.monotonic() if now is None else now
+        return (self.healthy_reads >= RELAY_PREFLIGHT_READS
+                and now - self.since >= RELAY_BOOT_WAIT_SECONDS)
+
+    def permitted(self, arm_marker, now=None):
+        return self.ready(now) and (self.auto_resume or arm_marker)
+
+
+def validate_relay_preflight(pins):
+    """Read-only health checks: clock, scheduler, MariaDB and complete status.
+
+    GPIO ownership is verified separately when libgpiod claims the lines.
+    This cannot measure relay contact position, motor flow or electrical OFF.
+    """
+    if datetime.now().year < 2025:
+        raise RuntimeError("System clock has not been set; schedules unsafe")
+    scheduler = subprocess.run(
+        ["systemctl", "is-active", "--quiet", "aquacore-scheduler.service"],
+        check=False, timeout=3
+    )
+    if scheduler.returncode != 0:
+        raise RuntimeError("aquacore-scheduler.service is not active")
+    rows = get_status(pins)
+    invalid = {name: rows.get(name) for name in pins
+               if rows.get(name) not in ("checked", "unchecked")}
+    if invalid:
+        raise RuntimeError("Invalid relay status: " + repr(invalid))
+    with database() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS n FROM options")
+            if cursor.fetchone()["n"] != 1:
+                raise RuntimeError("Expected one options row")
+            if pump_enabled(2):
+                cursor.execute("SELECT COUNT(*) AS n FROM fertilizer_pump2")
+                if cursor.fetchone()["n"] != 1:
+                    raise RuntimeError("Expected one Pump 2 configuration row")
+    return rows
+
+
+def hold_aquarium_outputs_off(request, pins, pumps, apply=True):
+    """Drive all *claimed* aquarium channels HIGH/OFF, excluding CPU cooler.
+
+    An unchecked GPIO or floating boot-time pin cannot be made safe by this
+    function. External normally-open power control is still required.
+    """
+    if not apply or request is None:
+        return
+    for pump in pumps:
+        if pump.apply and pump.active:
+            pump.off(status="interrupted")
+    for _physical, line in pins.values():
+        request.set_value(line, Value.ACTIVE)
+    for pump in pumps:
+        if pump.apply:
+            request.set_value(pump.pin[1], Value.ACTIVE)
 
 def pump_enabled(number):
     """Independent opt-in flag for each pump. Existing Pump 1 installs stay enabled."""
@@ -204,7 +288,7 @@ class FertilizerPump:
     Progress records describe GPIO commands, not measured liquid movement.
     The OFF timer runs independently of database and UI polling.
     """
-    def __init__(self, request, apply, *, table="options", pin=PUMP_PIN, status_field="fertilizer_pump_status"):
+    def __init__(self, request, apply, *, table="options", pin=PUMP_PIN, status_field="fertilizer_pump_status", activation_gate=None):
         if table not in ("options", "fertilizer_pump2"):
             raise ValueError("Invalid pump table")
         if status_field not in ("fertilizer_pump_status", "fertilizer_pump2_status"):
@@ -214,6 +298,7 @@ class FertilizerPump:
         self.status_field = status_field
         self.request = request
         self.apply = apply
+        self.activation_gate = activation_gate
         self.lock = threading.Lock()
         self.timer = None
         self.active = False
@@ -224,25 +309,32 @@ class FertilizerPump:
         if apply:
             # The freshly claimed line is initialized HIGH/OFF. A previous
             # interrupted run must never display as still running.
-            with database() as connection:
-                with connection.cursor() as cursor:
-                    cursor.execute(
-                        f"UPDATE {self.table} SET fertilizer_pulse_state='interrupted',"
-                        "fertilizer_pulse_finished_at=NOW(3) "
-                        "WHERE fertilizer_pulse_state='running'"
-                    )
-                    if self.table == "fertilizer_pump2":
-                        # Never replay a pending Pump 2 pulse from before reboot,
-                        # even when its timestamp happens to be recent.
+            # A DB failure at boot must NOT prevent the worker from holding
+            # its already-claimed GPIO lines OFF during later preflight.
+            try:
+                with database() as connection:
+                    with connection.cursor() as cursor:
                         cursor.execute(
-                            "UPDATE fertilizer_pump2 SET "
-                            "fertilizer_manual_processed_id=GREATEST("
-                            "fertilizer_manual_processed_id,fertilizer_manual_request_id),"
-                            "fertilizer_pulse_state='interrupted',"
+                            f"UPDATE {self.table} SET fertilizer_pulse_state='interrupted',"
                             "fertilizer_pulse_finished_at=NOW(3) "
-                            "WHERE fertilizer_pulse_state IN ('queued','stop_requested') "
-                            "OR fertilizer_manual_processed_id<fertilizer_manual_request_id"
+                            "WHERE fertilizer_pulse_state='running'"
                         )
+                        if self.table == "fertilizer_pump2":
+                            # Never replay a pending Pump 2 pulse from before reboot,
+                            # even when its timestamp happens to be recent.
+                            cursor.execute(
+                                "UPDATE fertilizer_pump2 SET "
+                                "fertilizer_manual_processed_id=GREATEST("
+                                "fertilizer_manual_processed_id,fertilizer_manual_request_id),"
+                                "fertilizer_pulse_state='interrupted',"
+                                "fertilizer_pulse_finished_at=NOW(3) "
+                                "WHERE fertilizer_pulse_state IN ('queued','stop_requested') "
+                                "OR fertilizer_manual_processed_id<fertilizer_manual_request_id"
+                            )
+            except (pymysql.MySQLError, OSError, RuntimeError) as exc:
+                LOG.error("Cannot clear old pump %s state during startup: %s; "
+                          "all aquarium outputs remain OFF until preflight succeeds",
+                          self.table, exc)
 
     def sync_status(self):
         """Mirror commanded GPIO pump state to the existing status singleton.
@@ -324,6 +416,8 @@ class FertilizerPump:
         """Start one GPIO pulse after recording the relay worker's start."""
         if not self.apply:
             return
+        if self.activation_gate is not None and not self.activation_gate():
+            raise RuntimeError("Aquarium equipment disarmed or preflight incomplete")
         # Defense in depth: even a future new caller of activate() cannot
         # bypass the per-worker manual arming and startup stability window.
         if self.table == "fertilizer_pump2" and (
@@ -558,58 +652,37 @@ def main():
         LOG.warning("DRY RUN: no GPIO changes will be made")
     else:
         LOG.warning("LIVE MODE: verify pin wiring and relay polarity first")
-    # Do not switch relays to a guess at startup; wait for a valid DB read.
-    # In particular, don't write OFF on transient DB failures.
+    # Existing relay commands may be stale after a crash. No aquarium load
+    # is allowed to energize until post-boot checks and explicit arming.
     previous = {}
-    # Never preserve Pump 2 permission across a reboot or even a worker crash.
-    # NOTE: no userspace code can protect its pin before the worker starts.
     if args.apply:
-        disarm_for_new_worker()
-        LOG.warning("Pump 2 disarmed on worker start. It must be rearmed "
-                    "locally after inspecting relay and tubing; hardware "
-                    "fail-OFF protection remains mandatory.")
-    request=setup_pins(pins,args.apply)
+        disarm_for_new_worker()  # independent Pump 2 interlock
+        disarm_for_new_worker(RELAY_ARM_FILE)  # all aquarium outputs
+        LOG.warning("All aquarium relays DISARMED after worker start. "
+                    "Software cannot control pins during bootloader/kernel "
+                    "startup. Keep equipment isolated until hardware is safe.")
+    request = setup_pins(pins, args.apply)
     worker_started = time.monotonic()
+    boot_gate = RelayStartupGate(auto_resume=relay_auto_resume(),
+                                started=worker_started)
     pump2_armed_logged = None
+    last_gate_message = None
+    was_permitted = False
     cooler_on = None
     cooler_thresholds = (COOLER_ON_C, COOLER_OFF_C)
     cooler_next_refresh = 0.0
-    pump = FertilizerPump(request, args.apply and pump_enabled(1))
+    allow_pump_activation = lambda: boot_gate.permitted(
+        is_armed(RELAY_ARM_FILE) if args.apply else False)
+    pump = FertilizerPump(request, args.apply and pump_enabled(1),
+                          activation_gate=allow_pump_activation)
     pump2 = FertilizerPump(request, args.apply and pump_enabled(2),
-                           table="fertilizer_pump2",pin=PUMP2_PIN,
-                           status_field="fertilizer_pump2_status")
+                           table="fertilizer_pump2", pin=PUMP2_PIN,
+                           status_field="fertilizer_pump2_status",
+                           activation_gate=allow_pump_activation)
     try:
       while RUNNING:
-        try:
-            pump.poll()
-        except (pymysql.MySQLError,OSError,RuntimeError,ValueError,KeyError):
-            LOG.exception('Fertilizer pump scheduling failed')
-        try:
-            pump.sync_status()
-        except (pymysql.MySQLError,OSError,RuntimeError,ValueError,KeyError):
-            LOG.exception("Unable to synchronize fertilizer_pump_status")
-        try:
-            if pump2.apply:
-                armed = is_armed()
-                if armed != pump2_armed_logged:
-                    LOG.warning("Pump 2 %s; output remains OFF unless worker is "
-                                "stable and arm marker is valid",
-                                "ARMED" if armed else "DISARMED")
-                    pump2_armed_logged = armed
-                if not armed:
-                    # Even if the arm file was removed mid-pulse, force OFF.
-                    if pump2.active:
-                        pump2.off(status="interrupted")
-                elif time.monotonic() - worker_started >= PUMP2_STARTUP_LOCK_SECONDS:
-                    pump2.poll()
-                # Otherwise hold Pump 2 HIGH/OFF; no queued or scheduled pulse
-                # may be activated during the first minute of worker startup.
-        except (pymysql.MySQLError,OSError,RuntimeError,ValueError,KeyError):
-            LOG.exception("Pump 2 scheduling failed")
-        try:
-            pump2.sync_status()
-        except (pymysql.MySQLError,OSError,RuntimeError,ValueError,KeyError):
-            LOG.exception("Pump 2 status synchronization failed")
+        # Keep CPU cooling independent of aquarium arming. On an unknown CPU
+        # temperature, the cooler intentionally fails ON to protect the SoC.
         try:
             if time.monotonic() >= cooler_next_refresh:
                 cooler_thresholds = load_cooler_thresholds(cooler_thresholds)
@@ -617,11 +690,93 @@ def main():
             cooler_on = update_cooler(request, cooler_on, args.apply, cooler_thresholds)
         except (OSError, RuntimeError, ValueError):
             LOG.exception("Cooler update failed")
+        rows = None
+        preflight_problem = None
         try:
-            rows=get_status(pins)
-            apply_states(rows,pins,previous,args.apply,request)
-        except (pymysql.MySQLError,OSError,RuntimeError,ValueError,KeyError):
-            LOG.exception("Relay cycle failed; retaining previous output")
+            rows = validate_relay_preflight(pins)
+            boot_gate.healthy()
+        except (pymysql.MySQLError, OSError, RuntimeError,
+                ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+            preflight_problem = str(exc)
+            boot_gate.fault()
+            if was_permitted and args.apply:
+                # A failure must require new deliberate arming, not just
+                # restoration of a stale database or scheduler process.
+                disarm_for_new_worker(RELAY_ARM_FILE)
+            was_permitted = False
+            previous.clear()
+
+        permitted = (preflight_problem is None and boot_gate.permitted(
+            is_armed(RELAY_ARM_FILE) if args.apply else False))
+        if not permitted:
+            if args.apply:
+                try:
+                    hold_aquarium_outputs_off(request, pins, (pump, pump2))
+                except (OSError, pymysql.MySQLError, RuntimeError):
+                    LOG.exception("CRITICAL: unable to hold relays HIGH/OFF; "
+                                  "physical power isolation is required")
+                    raise
+            message = (("preflight failed: " + preflight_problem) if preflight_problem
+                       else "waiting for 60s stable preflight" if not boot_gate.ready()
+                       else "healthy; waiting for manual /run/aquacore/relays-armed"
+                            if not boot_gate.auto_resume else "healthy; auto-resume enabled")
+            if message != last_gate_message:
+                LOG.warning("Aquarium outputs OFF: %s", message)
+                last_gate_message = message
+            # Publish both pump states as unchecked while disarmed.
+            for pump_controller in (pump, pump2):
+                try:
+                    pump_controller.sync_status()
+                except (pymysql.MySQLError, OSError, RuntimeError, ValueError):
+                    LOG.exception("Unable to sync pump OFF status")
+            time.sleep(args.interval)
+            continue
+
+        if not was_permitted:
+            LOG.warning("Aquarium relay output gate OPEN after stable self-check; "
+                        "restoring valid database commands")
+            previous.clear()
+        was_permitted = True
+        last_gate_message = None
+
+        try:
+            pump.poll()
+        except (pymysql.MySQLError, OSError, RuntimeError, ValueError, KeyError):
+            LOG.exception("Pump 1 scheduling failed")
+        try:
+            pump.sync_status()
+        except (pymysql.MySQLError, OSError, RuntimeError, ValueError, KeyError):
+            LOG.exception("Unable to synchronize Pump 1 status")
+
+        try:
+            if pump2.apply:
+                armed = is_armed()
+                if armed != pump2_armed_logged:
+                    LOG.warning("Pump 2 %s; output remains OFF unless worker "
+                                "is stable and marker valid",
+                                "ARMED" if armed else "DISARMED")
+                    pump2_armed_logged = armed
+                if not armed:
+                    if pump2.active:
+                        pump2.off(status="interrupted")
+                elif time.monotonic() - worker_started >= PUMP2_STARTUP_LOCK_SECONDS:
+                    pump2.poll()
+        except (pymysql.MySQLError, OSError, RuntimeError, ValueError, KeyError):
+            LOG.exception("Pump 2 scheduling failed")
+        try:
+            pump2.sync_status()
+        except (pymysql.MySQLError, OSError, RuntimeError, ValueError, KeyError):
+            LOG.exception("Unable to synchronize Pump 2 status")
+        try:
+            apply_states(rows, pins, previous, args.apply, request)
+        except (pymysql.MySQLError, OSError, RuntimeError, ValueError, KeyError):
+            LOG.exception("Relay command failed; dropping to OFF at next cycle")
+            boot_gate.fault()
+            previous.clear()
+            was_permitted = False
+            if args.apply:
+                disarm_for_new_worker(RELAY_ARM_FILE)
+                hold_aquarium_outputs_off(request, pins, (pump, pump2))
         time.sleep(args.interval)
     finally:
         pump.close()
