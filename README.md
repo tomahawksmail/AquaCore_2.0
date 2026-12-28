@@ -32,6 +32,7 @@ and pump charts are separate.
 
 - [Native Armbian services and GPIO guidance](deploy/NATIVE_ARMBIAN.md)
 - [Two-buffer sensor conversion, migration and database audit](deploy/PH_AND_DATABASE_AUDIT_20261116.md)
+- [ADS1115 A1 NTC wiring schematic and current two-buffer calibration guide](deploy/SENSOR_CALIBRATION_AND_NTC_A1.md)
 - [Telegram setup and access control](deploy/TELEGRAM.md)
 - [Fresh MariaDB installation only](deploy/EMPTY_DATABASE_RELEASE.md)
 - [Hardware health checks](deploy/check_health.sh)
