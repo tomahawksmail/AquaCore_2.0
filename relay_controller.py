@@ -19,6 +19,7 @@ import pymysql
 from pymysql.cursors import DictCursor
 from dotenv import load_dotenv
 from fertilizer_math import calibrated_seconds
+from pump2_boot_safety import disarm_for_new_worker, is_armed
 
 LOG = logging.getLogger("aquacore.relay")
 RUNNING = True
@@ -48,6 +49,7 @@ COOLER_PIN = (21, 232)  # PH8 / physical pin 21
 PUMP_PIN = (23, 230)    # Pump 1 / PH6 / physical pin 23; active-low
 PUMP2_PIN = (19, 231)   # Pump 2 / PH7 / physical pin 19; verify SPI overlay and wiring
 PUMP_MAX_SECONDS = 60
+PUMP2_STARTUP_LOCK_SECONDS = 60  # additionally block arming during worker startup
 
 def pump_enabled(number):
     """Independent opt-in flag for each pump. Existing Pump 1 installs stay enabled."""
@@ -218,6 +220,7 @@ class FertilizerPump:
         self.pulse_request_id = None
         self.generation = 0  # invalidate callbacks from an older pump pulse
         self.last_published = None  # status.fertilizer_pump_status, only in LIVE mode
+        self.created_at = time.monotonic()
         if apply:
             # The freshly claimed line is initialized HIGH/OFF. A previous
             # interrupted run must never display as still running.
@@ -228,6 +231,18 @@ class FertilizerPump:
                         "fertilizer_pulse_finished_at=NOW(3) "
                         "WHERE fertilizer_pulse_state='running'"
                     )
+                    if self.table == "fertilizer_pump2":
+                        # Never replay a pending Pump 2 pulse from before reboot,
+                        # even when its timestamp happens to be recent.
+                        cursor.execute(
+                            "UPDATE fertilizer_pump2 SET "
+                            "fertilizer_manual_processed_id=GREATEST("
+                            "fertilizer_manual_processed_id,fertilizer_manual_request_id),"
+                            "fertilizer_pulse_state='interrupted',"
+                            "fertilizer_pulse_finished_at=NOW(3) "
+                            "WHERE fertilizer_pulse_state IN ('queued','stop_requested') "
+                            "OR fertilizer_manual_processed_id<fertilizer_manual_request_id"
+                        )
 
     def sync_status(self):
         """Mirror commanded GPIO pump state to the existing status singleton.
@@ -309,6 +324,12 @@ class FertilizerPump:
         """Start one GPIO pulse after recording the relay worker's start."""
         if not self.apply:
             return
+        # Defense in depth: even a future new caller of activate() cannot
+        # bypass the per-worker manual arming and startup stability window.
+        if self.table == "fertilizer_pump2" and (
+                not is_armed() or
+                time.monotonic() - self.created_at < PUMP2_STARTUP_LOCK_SECONDS):
+            raise RuntimeError("Pump 2 disarmed or still in boot safety window")
         if not 0.25 <= float(duration) <= PUMP_MAX_SECONDS:
             raise ValueError("Unsafe fertilizer pulse duration")
         if request_id is not None:
@@ -540,7 +561,16 @@ def main():
     # Do not switch relays to a guess at startup; wait for a valid DB read.
     # In particular, don't write OFF on transient DB failures.
     previous = {}
+    # Never preserve Pump 2 permission across a reboot or even a worker crash.
+    # NOTE: no userspace code can protect its pin before the worker starts.
+    if args.apply:
+        disarm_for_new_worker()
+        LOG.warning("Pump 2 disarmed on worker start. It must be rearmed "
+                    "locally after inspecting relay and tubing; hardware "
+                    "fail-OFF protection remains mandatory.")
     request=setup_pins(pins,args.apply)
+    worker_started = time.monotonic()
+    pump2_armed_logged = None
     cooler_on = None
     cooler_thresholds = (COOLER_ON_C, COOLER_OFF_C)
     cooler_next_refresh = 0.0
@@ -559,7 +589,21 @@ def main():
         except (pymysql.MySQLError,OSError,RuntimeError,ValueError,KeyError):
             LOG.exception("Unable to synchronize fertilizer_pump_status")
         try:
-            pump2.poll()
+            if pump2.apply:
+                armed = is_armed()
+                if armed != pump2_armed_logged:
+                    LOG.warning("Pump 2 %s; output remains OFF unless worker is "
+                                "stable and arm marker is valid",
+                                "ARMED" if armed else "DISARMED")
+                    pump2_armed_logged = armed
+                if not armed:
+                    # Even if the arm file was removed mid-pulse, force OFF.
+                    if pump2.active:
+                        pump2.off(status="interrupted")
+                elif time.monotonic() - worker_started >= PUMP2_STARTUP_LOCK_SECONDS:
+                    pump2.poll()
+                # Otherwise hold Pump 2 HIGH/OFF; no queued or scheduled pulse
+                # may be activated during the first minute of worker startup.
         except (pymysql.MySQLError,OSError,RuntimeError,ValueError,KeyError):
             LOG.exception("Pump 2 scheduling failed")
         try:
