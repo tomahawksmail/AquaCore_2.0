@@ -1,0 +1,24 @@
+# Never commit secrets, runtime state or full microSD images.
+.env
+.env.*
+*.env
+*.env.*
+*.age
+*.age.partial
+*.img
+*.img.gz
+*.sql.gz
+*.sql.age
+*.tar.gz
+*.sqlite
+*.db
+*.key
+*.pem
+*.p12
+*.pfx
+*backup*.sql
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
