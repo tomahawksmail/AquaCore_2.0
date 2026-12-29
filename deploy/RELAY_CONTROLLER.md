@@ -21,6 +21,37 @@ CO₂ and UV physical outputs were swapped: **CO₂ is PI0 / 256 / physical 29**
 
 Relay inputs are **active LOW**: HIGH is requested OFF (`Value.ACTIVE` in this libgpiod configuration without `active_low=True`), LOW is requested ON (`Value.INACTIVE`). Do not connect relay coils or motors directly to Orange Pi GPIO. Verify voltage compatibility and arrange physical failsafe OFF bias; the kernel does *not* guarantee OFF after line release.
 
+## Test the 6-channel board with the 4-channel board disabled
+
+The four-channel board controls CO2 (256), CPU cooler (232), Pump 1 (230),
+and Pump 2 (231). Set `RELAY_4CH_ENABLED=0` in the root-only
+`/etc/aquacore/web.env` to exclude all four GPIO lines from the worker.
+The six-channel board continues to use O2 (262), Main Light (229),
+Backlight (272), Plant Light (76), and UV (228). The sixth channel is
+unassigned.
+
+**Important:** This is a *software exclusion*, not a physical OFF guarantee.
+Disconnect the four-channel module's low-voltage supply with all mains and
+aquarium loads isolated as needed. A disabled input may float or become LOW,
+turning an active-low relay ON. Verify NO (not NC) output wiring. Also provide
+independent CPU cooling while this board is off.
+
+For a short test, additionally set `PUMP1_ENABLED=0` and `PUMP2_ENABLED=0`
+and ensure no powered loads can operate unexpectedly. The web interface may
+still show a cached/requested CO2/cooler/pump state even though its GPIO is
+not owned. Any requested six-channel output can energize immediately on
+worker start, depending on saved database states.
+
+Inspect actual GPIO ownership after the worker starts:
+
+```bash
+gpioinfo -c gpiochip1 256 232 230 231 262 229 272 76 228
+```
+
+Only 262, 229, 272, 76 and 228 should show the `aquacore-relays`
+consumer. Four-channel pins remain unclaimed; **unclaimed does NOT mean
+voltage-level OFF**. Do not trust that as an electrical protection.
+
 ## Read-only inspection while AquaCore is running
 
 ```bash
