@@ -51,12 +51,25 @@ PUMP2_PIN = (19, 231)   # Pump 2 / PH7 / physical pin 19; verify SPI overlay and
 PUMP_MAX_SECONDS = 60
 PUMP2_STARTUP_LOCK_SECONDS = 60  # additionally block arming during worker startup
 
+# The 4-channel board has COOLER, PUMP1, CO2, PUMP2.
+# The 6-channel board has O2, Main Light, Backlight, Plant Light and UV.
+# This option only prevents SOFTWARE from requesting 4-channel GPIO lines.
+# It does not electrically disable the board or guarantee safe boot states.
+FOUR_CHANNEL_FIELDS = frozenset({"co2_status"})
+
+def four_channel_enabled():
+    return os.getenv("RELAY_4CH_ENABLED", "1").strip().lower() in (
+        "1", "true", "yes", "on"
+    )
+
 def pump_enabled(number):
     """Independent opt-in flag for each pump. Existing Pump 1 installs stay enabled."""
     if number not in (1, 2):
         raise ValueError("Unsupported pump number")
     default = "1" if number == 1 else "0"
-    return os.getenv(f"PUMP{number}_ENABLED", default).strip().lower() in ("1", "true", "yes", "on")
+    return (four_channel_enabled() and
+            os.getenv(f"PUMP{number}_ENABLED", default).strip().lower() in
+            ("1", "true", "yes", "on"))
 
 CPU_TEMP_PATH = "/sys/class/thermal/thermal_zone0/temp"
 COOLER_ON_C = 70.0
@@ -126,6 +139,11 @@ def load_config():
     all_pins = [physical for physical, _ in (*PIN_MAP.values(), *SPARE_PIN_MAP.values(), COOLER_PIN, PUMP_PIN, PUMP2_PIN)]
     if len(set(all_pins)) != len(all_pins):
         raise ValueError('Duplicate physical header pins across relay modules')
+    # Exclude CO2 on the 4-channel board when isolated; all other PIN_MAP
+    # fields belong to the independent 6-channel board.
+    if not four_channel_enabled():
+        return {name: pin for name, pin in PIN_MAP.items()
+                if name not in FOUR_CHANNEL_FIELDS}
     return dict(PIN_MAP)
 
 def database():
@@ -156,7 +174,9 @@ def get_status(pins):
 
 def request_relay_lines(pins):
     """Claim aquarium and cooler GPIO lines in one persistent request."""
-    line_ids=[number for _,number in pins.values()] + [COOLER_PIN[1]]
+    line_ids=[number for _,number in pins.values()]
+    if four_channel_enabled():
+        line_ids.append(COOLER_PIN[1])
     if pump_enabled(1):
         line_ids.append(PUMP_PIN[1])
     if pump_enabled(2):
@@ -171,7 +191,14 @@ def request_relay_lines(pins):
 def setup_pins(pins, apply):
     for field,(physical,pin) in pins.items():
         LOG.info("%s => physical pin %s / chip1 offset %s",field,physical,pin)
-    LOG.info("CPU cooler => physical pin %s / chip1 offset %s", *COOLER_PIN)
+    if four_channel_enabled():
+        LOG.info("CPU cooler => physical pin %s / chip1 offset %s", *COOLER_PIN)
+    else:
+        LOG.warning("4-CHANNEL RELAY BOARD DISABLED IN SOFTWARE: no GPIO claims "
+                    "for CO2=%s, cooler=%s, pump1=%s, pump2=%s. "
+                    "Physical power isolation is still required.",
+                    PIN_MAP["co2_status"][1], COOLER_PIN[1],
+                    PUMP_PIN[1], PUMP2_PIN[1])
     LOG.info("Fertilizer Pump 1 => pin %s / chip1 offset %s; enabled=%s",
              *PUMP_PIN, pump_enabled(1))
     LOG.info("Fertilizer Pump 2 => pin %s / chip1 offset %s; enabled=%s",
@@ -611,10 +638,12 @@ def main():
         except (pymysql.MySQLError,OSError,RuntimeError,ValueError,KeyError):
             LOG.exception("Pump 2 status synchronization failed")
         try:
-            if time.monotonic() >= cooler_next_refresh:
+            if four_channel_enabled() and time.monotonic() >= cooler_next_refresh:
                 cooler_thresholds = load_cooler_thresholds(cooler_thresholds)
                 cooler_next_refresh = time.monotonic() + COOLER_CONFIG_REFRESH_SECONDS
-            cooler_on = update_cooler(request, cooler_on, args.apply, cooler_thresholds)
+            if four_channel_enabled():
+                cooler_on = update_cooler(request, cooler_on, args.apply,
+                                          cooler_thresholds)
         except (OSError, RuntimeError, ValueError):
             LOG.exception("Cooler update failed")
         try:
@@ -640,10 +669,11 @@ def main():
             for _field,(_physical,pin) in pins.items():
                 try:request.set_value(pin,Value.ACTIVE)
                 except OSError:LOG.exception("Unable to de-energize line %s",pin)
-            try:
-                request.set_value(COOLER_PIN[1], Value.INACTIVE)  # request cooling on shutdown
-            except OSError:
-                LOG.exception("Unable to energize CPU cooler on shutdown")
+            if four_channel_enabled():
+                try:
+                    request.set_value(COOLER_PIN[1], Value.INACTIVE)  # request cooling on shutdown
+                except OSError:
+                    LOG.exception("Unable to energize CPU cooler on shutdown")
             request.release()
 
 if __name__ == "__main__":
