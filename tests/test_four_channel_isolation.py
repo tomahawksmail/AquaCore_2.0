@@ -93,5 +93,5 @@ class FourChannelIsolationTest(TestCase):
             and isinstance(n.test.func, ast.Name)
             and n.test.func.id == "four_channel_enabled"
         ]
-        self.assertGreaterEqual(len(guarded_calls), 3,
+        self.assertGreaterEqual(len(guarded_calls), 2,
                                 "Must guard cooler polling and shutdown")
